@@ -754,14 +754,14 @@ impl State {
     }
 
     fn volatile_mode(&self) -> bool {
-        if self.asynchronous.is_some() {
-            return true;
-        }
         #[cfg(feature = "test-control")]
-        if self.volatile_experiment.is_some() {
-            return true;
+        {
+            self.asynchronous.is_some() || self.volatile_experiment.is_some()
         }
-        false
+        #[cfg(not(feature = "test-control"))]
+        {
+            self.asynchronous.is_some()
+        }
     }
 
     fn committed_for_application(&self) -> Option<LogId<SessionConsensusNodeId>> {

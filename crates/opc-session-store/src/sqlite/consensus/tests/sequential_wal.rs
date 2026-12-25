@@ -6429,7 +6429,16 @@ fn basis_over_32_mib_uses_anonymous_projection_and_shared_extent_guard() {
                 let path = entry.ok()?.path();
                 let target = std::fs::read_link(&path).ok()?;
                 let target = target.to_string_lossy();
-                if !target.contains("etilqs_") || !target.ends_with(" (deleted)") {
+                let is_sqlite_unlinked_temp = target.contains("etilqs_")
+                    || target
+                        .strip_suffix(" (deleted)")
+                        .and_then(|prefix| prefix.rsplit('/').next())
+                        .is_some_and(|name| {
+                            name.starts_with('#')
+                                && name.len() > 1
+                                && name[1..].bytes().all(|byte| byte.is_ascii_digit())
+                        });
+                if !is_sqlite_unlinked_temp || !target.ends_with(" (deleted)") {
                     return None;
                 }
                 // Keep no duplicate descriptor alive across the owner's drop. Match
