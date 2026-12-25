@@ -597,7 +597,7 @@ impl PreparedFencedTransitionJournal {
         let mut conn = Connection::open_with_flags(&path.sqlite_path, flags)
             .map_err(|_| journal_unavailable())?;
         configure_journal_sqlite_limits(&conn)?;
-        let progress_budget = install_journal_progress_handler(&conn);
+        let progress_budget = install_journal_progress_handler(&mut conn);
         #[cfg(unix)]
         path.path_guard.verify_connection(&conn)?;
         initialize_connection(&mut conn, &key, mode, &progress_budget)?;
@@ -1073,7 +1073,7 @@ impl FencedTransitionV2PreparedJournal {
         let mut conn = Connection::open_with_flags(&path.sqlite_path, flags)
             .map_err(|_| v2_journal_unavailable())?;
         configure_v2_journal_sqlite_limits(&conn)?;
-        let progress_budget = install_journal_progress_handler(&conn);
+        let progress_budget = install_journal_progress_handler(&mut conn);
         #[cfg(unix)]
         path.path_guard
             .verify_connection(&conn)
@@ -1093,7 +1093,7 @@ impl FencedTransitionV2PreparedJournal {
             let mut reader = Connection::open_with_flags(&path.sqlite_path, flags)
                 .map_err(|_| v2_journal_unavailable())?;
             configure_v2_journal_sqlite_limits(&reader)?;
-            let reader_budget = install_journal_progress_handler(&reader);
+            let reader_budget = install_journal_progress_handler(&mut reader);
             #[cfg(unix)]
             path.path_guard
                 .verify_connection(&reader)
@@ -4063,7 +4063,7 @@ fn update_v2_journal_membership_after_insert(
     Ok(())
 }
 
-fn install_journal_progress_handler(conn: &Connection) -> Arc<JournalSqliteProgressBudget> {
+fn install_journal_progress_handler(conn: &mut Connection) -> Arc<JournalSqliteProgressBudget> {
     let progress_budget = Arc::new(JournalSqliteProgressBudget::new());
     let handler_budget = Arc::clone(&progress_budget);
     // rusqlite rejects hooks on borrowed raw handles. Journal constructors
@@ -5809,7 +5809,7 @@ mod tests {
 
         let mut connection = Connection::open(&path).expect("reopen catalog fixture");
         configure_journal_sqlite_limits(&connection).expect("configure SQLite limits");
-        let budget = install_journal_progress_handler(&connection);
+        let budget = install_journal_progress_handler(&mut connection);
         assert_coarse_unavailable(with_journal_progress_budget_limit(
             &mut connection,
             &budget,
@@ -5838,7 +5838,7 @@ mod tests {
     fn sqlite_progress_budget_rolls_back_interrupted_mutation() {
         let mut connection = Connection::open_in_memory().expect("open progress fixture");
         configure_journal_sqlite_limits(&connection).expect("configure SQLite limits");
-        let budget = install_journal_progress_handler(&connection);
+        let budget = install_journal_progress_handler(&mut connection);
         with_journal_progress_budget(&mut connection, &budget, |connection| {
             connection
                 .execute_batch("CREATE TABLE progress_probe (value INTEGER) STRICT")
@@ -6523,7 +6523,7 @@ mod tests {
         fn measured_callbacks(body_size: usize, fill: u8) -> usize {
             let fixture = JournalFixture::new(fill);
             drop(fixture.open());
-            let connection = Connection::open(&fixture.path).expect("open work fixture");
+            let mut connection = Connection::open(&fixture.path).expect("open work fixture");
             let request_id =
                 FencedTransitionRequestId::from_bytes([fill; FENCED_TRANSITION_REQUEST_ID_BYTES]);
             let integrity_tag = [fill; PREPARED_FENCED_TRANSITION_JOURNAL_KEY_BYTES];
@@ -6686,7 +6686,7 @@ mod tests {
         let fixture = JournalFixture::new(0x50);
         let mut connection = Connection::open(&fixture.path).expect("open length-limit fixture");
         configure_journal_sqlite_limits(&connection).expect("configure journal limits");
-        let budget = install_journal_progress_handler(&connection);
+        let budget = install_journal_progress_handler(&mut connection);
         initialize_connection(
             &mut connection,
             &fixture.bound_key(),

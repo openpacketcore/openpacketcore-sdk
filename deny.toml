@@ -22,6 +22,12 @@ ignore = [
     # integration moves to a patched rkyv or the pinned openraft drops it.
     # Mirror of .cargo/audit.toml — keep in sync.
     { id = "RUSTSEC-2026-0235", reason = "rkyv OOB read: never compiled (optional never-enabled rust_decimal feature); no patched 0.7.x release exists" },
+    # `chrono` is marked unmaintained upstream with no patched release. It is
+    # not a direct workspace dependency; it enters transitively via the pinned
+    # openraft fork, rasn, and russh-util. Track migration off chrono upstream
+    # and remove once those dependencies drop it.
+    # Mirror of .cargo/audit.toml — keep in sync.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained: no patched release; transitive-only via pinned openraft fork, rasn, and russh-util" },
 
 ]
 

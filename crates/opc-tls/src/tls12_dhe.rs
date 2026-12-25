@@ -41,6 +41,7 @@ static GROUP2048: Ffdhe = Ffdhe {
 };
 
 pub(super) fn provider(legacy_dhe_rsa: bool) -> CryptoProvider {
+    #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     if legacy_dhe_rsa {
         provider
@@ -72,6 +73,7 @@ impl Ffdhe {
 impl SupportedKxGroup for Ffdhe {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let mut entropy = Zeroizing::new([0u8; 64]);
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .secure_random
             .fill(&mut *entropy)

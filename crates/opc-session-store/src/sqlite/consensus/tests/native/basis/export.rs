@@ -50,7 +50,7 @@ fn native_snapshot_export_reuses_insert_preparations_and_preserves_exact_rows() 
         .unwrap();
     storage.replay_committed().unwrap();
     let basis = SqliteSessionBackend::in_memory().unwrap();
-    let conn = basis.conn.blocking_lock();
+    let mut conn = basis.conn.blocking_lock();
     initialize_schema_with_profile(
         &conn,
         identity(),

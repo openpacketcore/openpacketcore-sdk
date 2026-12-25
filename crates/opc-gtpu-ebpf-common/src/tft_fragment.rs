@@ -332,6 +332,9 @@ impl TftFragmentBucket {
     /// an exact live key before an expired slot may be reused. Work is bounded
     /// by four key comparisons and 64 interval comparisons. No helper, BPF
     /// subprogram, allocation, or whole-entry copy is permitted under the lock.
+    // Keep indexed loops to preserve the pinned eBPF `.text` section bytes
+    // and verifier proof in `opc-gtpu-datapath.bpf.o`.
+    #[allow(clippy::needless_range_loop)]
     #[must_use]
     #[inline(always)]
     pub fn apply(

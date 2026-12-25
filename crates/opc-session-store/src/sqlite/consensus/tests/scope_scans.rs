@@ -121,19 +121,17 @@ fn sqlite_scope_scan_wal_admission_waits_ahead_of_later_writers() {
             fixture.source,
         ));
         let key = ScopeSchedulerKey::from_bytes([9; 32]);
-        let mut admission = Box::pin(
-            registry.admit(
-                key,
-                CaptureCost::Sqlite,
-                None,
-                scheduler
-                    .reserve(key, ScopeWorkClass::Normal)
-                    .await
-                    .unwrap(),
-            ),
-        );
+        let mut admission = std::pin::pin!(registry.admit(
+            key,
+            CaptureCost::Sqlite,
+            None,
+            scheduler
+                .reserve(key, ScopeWorkClass::Normal)
+                .await
+                .unwrap(),
+        ));
         assert!(futures_util::poll!(admission.as_mut()).is_pending());
-        let mut next_writer = Box::pin(fixture.backend.conn.lock());
+        let mut next_writer = std::pin::pin!(fixture.backend.conn.lock());
         assert!(futures_util::poll!(next_writer.as_mut()).is_pending());
         drop(writer);
         let std::task::Poll::Ready(Ok(view)) = futures_util::poll!(admission.as_mut()) else {
@@ -509,7 +507,7 @@ fn sqlite_scope_wal_probe_waits_for_writer_and_cancellation_releases_its_place()
         tokio::time::pause();
         let mut waiting = probe();
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-        let mut next_writer = Box::pin(fixture.backend.conn.lock());
+        let mut next_writer = std::pin::pin!(fixture.backend.conn.lock());
         assert!(futures_util::poll!(next_writer.as_mut()).is_pending());
         assert!(
             tokio::time::timeout(Duration::from_secs(3), waiting.as_mut())

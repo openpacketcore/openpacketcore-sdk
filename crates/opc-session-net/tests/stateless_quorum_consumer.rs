@@ -5843,14 +5843,14 @@ async fn protected_consumer_chain_after_activation(caller_budget: Duration) {
     let mut servers = Vec::with_capacity(THREE_VOTER_COUNT);
     let mut addresses = Vec::with_capacity(THREE_VOTER_COUNT);
     let mut counted_services = Vec::with_capacity(THREE_VOTER_COUNT);
-    for index in 0..THREE_VOTER_COUNT {
+    for (index, store) in fleet.stores.iter().enumerate().take(THREE_VOTER_COUNT) {
         let counted = Arc::new(CountingFencedConsumerOperations::new(Arc::new(
-            fleet.stores[index].consumer_service(),
+            store.consumer_service(),
         )));
         let (server, address) = SessionQuorumConsumerServer::new(
             Arc::clone(&counted) as Arc<dyn SessionQuorumConsumer>,
             pki.server_config(&three_voter_spiffe(index)),
-            three_voter_authorizer(&fleet.stores[index], &client_spiffe).await,
+            three_voter_authorizer(store, &client_spiffe).await,
         )
         .listen(
             "127.0.0.1:0"
@@ -7213,14 +7213,14 @@ async fn public_three_voter_fenced_recovery_survives_response_loss_and_full_rest
     let mut loss_servers = Vec::with_capacity(THREE_VOTER_COUNT);
     let mut loss_addresses = Vec::with_capacity(THREE_VOTER_COUNT);
     let mut response_losses = Vec::with_capacity(THREE_VOTER_COUNT);
-    for index in 0..THREE_VOTER_COUNT {
+    for (index, store) in fleet.stores.iter().enumerate().take(THREE_VOTER_COUNT) {
         let response_loss = Arc::new(CommitThenLoseConsumerResponse::transition(Arc::new(
-            fleet.stores[index].consumer_service(),
+            store.consumer_service(),
         )));
         let (server, address) = SessionQuorumConsumerServer::new(
             response_loss.clone(),
             pki.server_config(&three_voter_spiffe(index)),
-            three_voter_authorizer(&fleet.stores[index], &client_spiffe).await,
+            three_voter_authorizer(store, &client_spiffe).await,
         )
         .listen(
             "127.0.0.1:0"
@@ -7358,15 +7358,15 @@ async fn public_three_voter_fenced_recovery_survives_response_loss_and_full_rest
     let mut recovery_servers = Vec::with_capacity(THREE_VOTER_COUNT);
     let mut recovery_addresses = Vec::with_capacity(THREE_VOTER_COUNT);
     let mut recovery_observers = Vec::with_capacity(THREE_VOTER_COUNT);
-    for index in 0..THREE_VOTER_COUNT {
+    for (index, store) in fleet.stores.iter().enumerate().take(THREE_VOTER_COUNT) {
         let observer = Arc::new(CommitThenLoseConsumerResponse::transition(Arc::new(
-            fleet.stores[index].consumer_service(),
+            store.consumer_service(),
         )));
         observer.lose_transition.store(false, Ordering::SeqCst);
         let (server, address) = SessionQuorumConsumerServer::new(
             observer.clone(),
             pki.server_config(&three_voter_spiffe(index)),
-            three_voter_authorizer(&fleet.stores[index], &client_spiffe).await,
+            three_voter_authorizer(store, &client_spiffe).await,
         )
         .listen(
             "127.0.0.1:0"
@@ -7538,12 +7538,12 @@ async fn persistent_three_voter_fenced_status_converges_after_response_loss_and_
     let transition_server = AbortConsumerServerOnDrop::new(transition_server);
     let mut recovery_servers = Vec::with_capacity(THREE_VOTER_COUNT);
     let mut recovery_addresses = Vec::with_capacity(THREE_VOTER_COUNT);
-    for index in 0..THREE_VOTER_COUNT {
+    for (index, store) in fleet.stores.iter().enumerate().take(THREE_VOTER_COUNT) {
         let recovery_spiffe = three_voter_spiffe(index);
         let (server, address) = SessionQuorumConsumerServer::new(
-            Arc::new(fleet.stores[index].consumer_service()),
+            Arc::new(store.consumer_service()),
             pki.server_config(&recovery_spiffe),
-            three_voter_authorizer(&fleet.stores[index], &client_spiffe).await,
+            three_voter_authorizer(store, &client_spiffe).await,
         )
         .listen(
             "127.0.0.1:0"

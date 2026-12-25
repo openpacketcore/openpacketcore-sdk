@@ -112,10 +112,19 @@ macro_rules! var_array {
             }
         }
 
+        #[allow(clippy::try_from_instead_of_from_str)]
         impl<'a> TryFrom<&'a str> for $name {
             type Error = InvalidLength;
 
             fn try_from(value: &'a str) -> Result<Self, Self::Error> {
+                Self::try_new(value.as_bytes())
+            }
+        }
+
+        impl core::str::FromStr for $name {
+            type Err = InvalidLength;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
                 Self::try_new(value.as_bytes())
             }
         }

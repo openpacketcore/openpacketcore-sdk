@@ -653,10 +653,14 @@ impl LoopbackNetwork {
         target: usize,
         override_reply: V2ProfilePeerOverride,
     ) {
-        for source in 0..self.node_ids.len() {
+        for (source, row) in self
+            .v2_profile_overrides
+            .iter()
+            .enumerate()
+            .take(self.node_ids.len())
+        {
             if source != target {
-                self.v2_profile_overrides[source][target]
-                    .store(override_reply as usize, Ordering::Release);
+                row[target].store(override_reply as usize, Ordering::Release);
             }
         }
     }
@@ -1736,13 +1740,18 @@ async fn live_three_to_five_to_three_preserves_quorum_and_fences_removed_voters(
     fleet.network.heal(unavailable);
     wait_ready(&fleet.stores, &[0, 1, 2]).await;
 
-    for index in 0..EXPANDED_MEMBER_COUNT {
+    for (index, transport) in fleet
+        .transports
+        .iter()
+        .enumerate()
+        .take(EXPANDED_MEMBER_COUNT)
+    {
         assert!(
-            fleet.transports[index].voting_admissions() > 0,
+            transport.voting_admissions() > 0,
             "node {index} never admitted a store-issued joint-voting proof"
         );
         assert!(
-            fleet.transports[index].finalizations() > 0,
+            transport.finalizations() > 0,
             "node {index} never admitted a store-issued uniform proof"
         );
     }

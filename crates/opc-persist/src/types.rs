@@ -1166,11 +1166,7 @@ fn is_ipv4_candidate(candidate: &str) -> bool {
         }
     }
 
-    if parts_seen != 4 {
-        return false;
-    }
-
-    true
+    parts_seen == 4
 }
 
 fn contains_ipv6(input: &str) -> bool {

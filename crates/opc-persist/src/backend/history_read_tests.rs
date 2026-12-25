@@ -212,7 +212,7 @@ async fn genuine_standalone_history_keeps_its_read_and_write_contract() {
 // Refuse one actual SQLite read without modifying stored bytes. The source
 // boundary must retain the failed-read class, including inside write APIs.
 fn deny_column_read(
-    conn: &rusqlite::Connection,
+    conn: &mut rusqlite::Connection,
     table: &'static str,
     column: &'static str,
     occurrence: usize,
@@ -249,7 +249,7 @@ async fn rollback_point_read_outage_is_unavailable() {
     let before = std::fs::read(&path).unwrap();
     let wal_before = std::fs::read(path.with_extension("sqlite-wal")).unwrap();
     let reads = deny_column_read(
-        &*backend.conn.lock().await,
+        &mut *backend.conn.lock().await,
         "config_history",
         "principal",
         1,
@@ -321,7 +321,7 @@ async fn append_replay_digest_read_outage_is_unavailable() {
     let wal_before = std::fs::read(path.with_extension("sqlite-wal")).unwrap();
     // The latest-head query reads principal first; the replay-index query is second.
     let reads = deny_column_read(
-        &*backend.conn.lock().await,
+        &mut *backend.conn.lock().await,
         "config_history",
         "principal",
         2,
@@ -364,13 +364,13 @@ async fn audit_read_outage_is_unavailable(table: &'static str, column: &'static 
     .unwrap();
     store.initialize_cluster().await.unwrap();
     store.shutdown().await.unwrap();
-    let conn = backend.conn.lock().await;
+    let mut conn = backend.conn.lock().await;
     assert!(crate::consensus::read_sync(&conn, &key, identity)
         .unwrap()
         .is_none());
     let before = std::fs::read(&path).unwrap();
     let wal_before = std::fs::read(path.with_extension("sqlite-wal")).unwrap();
-    let reads = deny_column_read(&conn, table, column, 1);
+    let reads = deny_column_read(&mut conn, table, column, 1);
     let error = crate::error::history_read_error(
         crate::consensus::read_sync(&conn, &key, identity)
             .err()

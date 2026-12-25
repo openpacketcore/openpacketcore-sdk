@@ -930,9 +930,9 @@ where
     async fn auth_publickey_offered(
         &mut self,
         _user: &str,
-        public_key: &PublicKey,
+        offer: server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        if self.auth_policy.allows(public_key) {
+        if self.auth_policy.allows(offer.public_key) {
             Ok(Auth::Accept)
         } else {
             Ok(reject_publickey())
@@ -942,9 +942,9 @@ where
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        if !self.auth_policy.allows(public_key) {
+        if !self.auth_policy.allows(key.public_key) {
             return Ok(reject_publickey());
         }
         match opc_mgmt_principal::principal_for_ssh_user(

@@ -467,6 +467,7 @@ fn raw_client_config(
 ) -> tokio_rustls::rustls::ClientConfig {
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(ca.der().clone()).expect("add test CA");
+    #[allow(deprecated)]
     let builder = tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(roots);
     match validity {
         None => builder.with_no_client_auth(),
@@ -482,6 +483,7 @@ fn raw_client_config(
 fn raw_tls12_client_config(ca: &TestCa) -> tokio_rustls::rustls::ClientConfig {
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(ca.der().clone()).expect("add test CA");
+    #[allow(deprecated)]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let builder = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS12])
@@ -862,6 +864,7 @@ async fn direct_non_success_cea_is_emitted_as_rejected_then_both_sides_close() {
 
 #[tokio::test]
 async fn cipher_allowlist_filters_handshake_advertisement_and_negotiates_fallback() {
+    #[allow(deprecated)]
     let provider = tokio_rustls::rustls::crypto::ring::default_provider();
     assert_ne!(
         provider

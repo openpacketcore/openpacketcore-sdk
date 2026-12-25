@@ -147,6 +147,7 @@ pub(crate) struct GlobalChargeBudget {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod production_tests {
     include!("fenced_mutation_roster_storage/retired_admission_tests.rs");
 

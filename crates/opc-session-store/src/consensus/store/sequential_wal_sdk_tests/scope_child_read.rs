@@ -518,9 +518,9 @@ async fn scope_child_read_current_is_complete_ordered_read_only_and_authority_bo
                 .unwrap();
             let before = writer.reopen(&identity("worker-1")).await.unwrap();
             let applied = fleet.stores[leader].status().applied_index;
-            for index in 0..3 {
+            for (index, store) in fleet.stores.iter().enumerate().take(3) {
                 let reader = service(index);
-                let barriers = fleet.stores[index].scope_read_barrier_count_for_test();
+                let barriers = store.scope_read_barrier_count_for_test();
                 let rows = reader
                     .read_current(
                         &identity("worker-1"),
@@ -530,7 +530,7 @@ async fn scope_child_read_current_is_complete_ordered_read_only_and_authority_bo
                     .await
                     .unwrap();
                 assert_eq!(
-                    fleet.stores[index].scope_read_barrier_count_for_test(),
+                    store.scope_read_barrier_count_for_test(),
                     barriers + 1,
                     "all keys and authority use exactly one complete barrier"
                 );

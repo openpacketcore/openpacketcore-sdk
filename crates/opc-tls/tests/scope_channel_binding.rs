@@ -491,9 +491,10 @@ async fn tls12_compatibility_configuration_cannot_admit_scope_traffic() {
         .unwrap()
         .begin_handshake()
         .unwrap();
-    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new({
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+    }))
     .with_protocol_versions(&[&rustls::version::TLS12])
     .unwrap()
     .dangerous()

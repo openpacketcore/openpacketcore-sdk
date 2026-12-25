@@ -10364,7 +10364,7 @@ mod tests {
         let byte_length = candidate.metadata().expect("candidate metadata").len();
         let detach_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed_detach_attempts = Arc::clone(&detach_attempts);
-        let conn = state_machine.core.conn.lock().await;
+        let mut conn = state_machine.core.conn.lock().await;
         conn.authorizer(Some(move |context: AuthContext<'_>| {
             if matches!(context.action, AuthAction::Detach { .. }) {
                 observed_detach_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10483,7 +10483,7 @@ mod tests {
                 .1;
             let readback_denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let observed_readback_denied = Arc::clone(&readback_denied);
-            let conn = state_machine.core.conn.lock().await;
+            let mut conn = state_machine.core.conn.lock().await;
             if case == "readback-error" {
                 conn.authorizer(Some(move |context: AuthContext<'_>| {
                     if observed_readback_denied.load(std::sync::atomic::Ordering::Acquire)
@@ -10935,7 +10935,7 @@ mod tests {
         let observed_post_commit_readbacks = Arc::clone(&post_commit_readbacks);
         let observed_exact_readback_completed = Arc::clone(&exact_readback_completed);
         {
-            let conn = target.core.conn.lock().await;
+            let mut conn = target.core.conn.lock().await;
             conn.authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(context.action, AuthAction::Detach { .. }) {
                     // The install primitive exhausts its two local cleanup
@@ -10985,7 +10985,7 @@ mod tests {
             "the real directory applied the one-member successor and suspended the predecessor engine route"
         );
         {
-            let conn = target.core.conn.lock().await;
+            let mut conn = target.core.conn.lock().await;
             conn.authorizer(Some(|_: AuthContext<'_>| Authorization::Allow))
                 .expect("SQLite test hook registration");
             let (observed_meta, file_name, _, _) =
@@ -13087,7 +13087,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let hook_attempts = Arc::clone(&attempts);
         {
-            let conn = machine.core.conn.lock().await;
+            let mut conn = machine.core.conn.lock().await;
             conn.authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(context.action, AuthAction::Detach { .. }) {
                     hook_attempts.fetch_add(1, Ordering::SeqCst);
@@ -13110,7 +13110,7 @@ mod tests {
         );
         assert!(machine.applied_state().await.is_err());
         {
-            let conn = machine.core.conn.lock().await;
+            let mut conn = machine.core.conn.lock().await;
             conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
                 .expect("SQLite test hook registration");
             assert_eq!(
@@ -15511,10 +15511,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(1),
             diagnostics.wait_for_maintenance_for_test(|| {
-                if diagnostics.snapshot().consensus_log_prune_completed_turns == 1 {
-                    return true;
-                }
-                false
+                diagnostics.snapshot().consensus_log_prune_completed_turns == 1
             }),
         )
         .await
@@ -15730,10 +15727,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(1),
             diagnostics.wait_for_maintenance_for_test(|| {
-                if diagnostics.snapshot().proactive_checkpoint_busy == 1 {
-                    return true;
-                }
-                false
+                diagnostics.snapshot().proactive_checkpoint_busy == 1
             }),
         )
         .await
@@ -15745,10 +15739,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(1),
             diagnostics.wait_for_maintenance_for_test(|| {
-                if diagnostics.snapshot().proactive_checkpoint_completed == 1 {
-                    return true;
-                }
-                false
+                diagnostics.snapshot().proactive_checkpoint_completed == 1
             }),
         )
         .await
@@ -16992,7 +16983,13 @@ mod tests {
 
         let directory = FixedRawReadStoreFixture::new();
         let probe_path = directory.snapshot_path().join("probe");
-        let probe = std::fs::File::create(&probe_path).expect("create fs-verity probe");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&probe_path)
+            .expect("create fs-verity probe");
         match opc_fs_verity_sys::measure(probe.as_fd()) {
             Err(opc_fs_verity_sys::Error::Measure(error))
                 if error.raw_os_error() == Some(libc::ENODATA) => {}

@@ -136,8 +136,8 @@ pub(super) fn parse(payload: &[u8]) -> Option<SctpEvent> {
                 values: [0; MAX_RESET_STREAM_IDS],
                 len: u8::try_from(count).ok()?,
             };
-            for index in 0..count {
-                streams.values[index] = read_u16_ne(payload, 12 + 2 * index)?;
+            for (index, slot) in streams.values.iter_mut().take(count).enumerate() {
+                *slot = read_u16_ne(payload, 12 + 2 * index)?;
             }
             Some(SctpEvent::StreamReset {
                 assoc_id: read_i32_ne(payload, 8)?,

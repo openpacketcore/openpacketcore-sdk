@@ -356,9 +356,10 @@ async fn vault_untrusted_tls_is_configuration_without_fast_retries() {
     use tokio_rustls::rustls;
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new({
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+    }))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()

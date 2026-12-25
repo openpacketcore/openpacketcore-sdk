@@ -1021,7 +1021,7 @@ fn inspect_replica_from_pinned_with_budget<T>(
         return Err(RecoveryError::WorkLimitExceeded);
     }
     let file_identity = pinned_file_identity(input.key, database_file)?;
-    let conn = open_read_only_pinned(database_file)?;
+    let mut conn = open_read_only_pinned(database_file)?;
     #[cfg(test)]
     run_pinned_inspection_path_swap_hook(true, &database_path);
     let started = budget.started;

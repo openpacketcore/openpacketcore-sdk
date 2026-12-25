@@ -309,7 +309,8 @@ pub(super) fn open(
         return Err(RetainedConfigError::Rejected);
     }
     if !database_exists {
-        let conn = Connection::open_in_memory().map_err(|_| RetainedConfigError::Unavailable)?;
+        let mut conn =
+            Connection::open_in_memory().map_err(|_| RetainedConfigError::Unavailable)?;
         let progress = Arc::clone(work);
         conn.progress_handler(1000, Some(move || progress.check().is_err()))
             .map_err(|_| RetainedConfigError::Unavailable)?;
@@ -342,7 +343,7 @@ pub(super) fn open(
         )
         .map_err(|_| RetainedConfigError::Unavailable)?;
         checkpoint(work, "binding_stored")?;
-        validate_connection(&conn, &options, &record, &key, work)?;
+        validate_connection(&mut conn, &options, &record, &key, work)?;
         let serialized = conn
             .serialize(rusqlite::MAIN_DB)
             .map_err(|_| RetainedConfigError::Unavailable)?;

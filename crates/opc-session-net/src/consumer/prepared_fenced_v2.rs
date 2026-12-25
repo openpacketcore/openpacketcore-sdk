@@ -3846,7 +3846,7 @@ mod tests {
             });
             blocked.await.unwrap();
             {
-                let mut abandon = Box::pin(handle.abandon_unexecuted());
+                let mut abandon = std::pin::pin!(handle.abandon_unexecuted());
                 assert!(futures_util::poll!(abandon.as_mut()).is_pending());
             }
             assert_eq!(

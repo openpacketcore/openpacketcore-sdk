@@ -40,7 +40,7 @@ opc-proto-tft = { path = "../opc-proto-tft", version = "0.2.0" }
 opc-types = { path = "../opc-types", version = "0.2.0" }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
-p521 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 rand = { workspace = true }
 rsa = { workspace = true }
 sha1 = { workspace = true }

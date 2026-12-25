@@ -713,7 +713,7 @@ fn restore_cursor(conn: &rusqlite::Connection) -> RestoreScanCursor {
     .unwrap()
 }
 
-fn reject_restore_cursor(conn: &rusqlite::Connection, cursor: RestoreScanCursor) {
+fn reject_restore_cursor(conn: &mut rusqlite::Connection, cursor: RestoreScanCursor) {
     let error = ops::scan_restore_records_sync(
         conn,
         RestoreScanRequest {
@@ -747,7 +747,7 @@ fn snapshot_install_preserves_original_revision_and_invalidates_source_and_targe
         let target = fixture();
         let backend =
             SqliteSessionBackend::open(target.directory.path().join("source.sqlite")).unwrap();
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         let old_cursor = restore_cursor(&conn);
         target
             .wal
@@ -765,18 +765,18 @@ fn snapshot_install_preserves_original_revision_and_invalidates_source_and_targe
         );
         assert_ne!(installed.0, source_state.0);
         assert!(*installed.2 != *source_state.2);
-        reject_restore_cursor(&conn, restore_cursor(&raw));
-        reject_restore_cursor(&conn, old_cursor);
+        reject_restore_cursor(&mut conn, restore_cursor(&raw));
+        reject_restore_cursor(&mut conn, old_cursor);
         if let Some((epoch, key)) = first_target.take() {
             assert_ne!(installed.0, epoch);
             assert!(*installed.2 != key);
-            reject_restore_cursor(&conn, first_cursor.take().unwrap());
+            reject_restore_cursor(&mut conn, first_cursor.take().unwrap());
         } else {
             first_target = Some((installed.0, *installed.2));
             first_cursor = Some(restore_cursor(&conn));
         }
         let page = ops::scan_restore_records_sync(
-            &conn,
+            &mut conn,
             RestoreScanRequest {
                 scope: RestoreScanScope::all(),
                 cursor: None,
@@ -6429,7 +6429,16 @@ fn basis_over_32_mib_uses_anonymous_projection_and_shared_extent_guard() {
                 let path = entry.ok()?.path();
                 let target = std::fs::read_link(&path).ok()?;
                 let target = target.to_string_lossy();
-                if !target.contains("etilqs_") || !target.ends_with(" (deleted)") {
+                let is_sqlite_unlinked_temp = target.contains("etilqs_")
+                    || target
+                        .strip_suffix(" (deleted)")
+                        .and_then(|prefix| prefix.rsplit('/').next())
+                        .is_some_and(|name| {
+                            name.starts_with('#')
+                                && name.len() > 1
+                                && name[1..].bytes().all(|byte| byte.is_ascii_digit())
+                        });
+                if !is_sqlite_unlinked_temp || !target.ends_with(" (deleted)") {
                     return None;
                 }
                 // Keep no duplicate descriptor alive across the owner's drop. Match

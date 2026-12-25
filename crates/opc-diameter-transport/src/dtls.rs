@@ -1987,6 +1987,7 @@ fn validate_peer_certificate_chain(
         PeerUsage::Server => webpki::KeyUsage::server_auth(),
         PeerUsage::Client => webpki::KeyUsage::client_auth(),
     };
+    #[allow(deprecated)]
     let provider = tokio_rustls::rustls::crypto::ring::default_provider();
     if validation.revocation.as_ref().is_some_and(|v| !v.current()) {
         return Err(DiameterTlsError::Authentication);

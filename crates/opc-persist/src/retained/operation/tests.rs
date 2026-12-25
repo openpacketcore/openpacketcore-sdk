@@ -234,7 +234,7 @@ fn cancelled_wait_and_join_keep_live_admission() {
             hold.entered().await;
             let held = lock_held(&path) && ADMISSION_GATE.available_permits() == 3;
             let wait_pending = {
-                let mut wait = Box::pin(operation.wait());
+                let mut wait = std::pin::pin!(operation.wait());
                 poll_once(wait.as_mut()).await.is_pending()
             };
             let cancellation_requested = operation.work.cancelled.load(Ordering::Acquire);
@@ -246,7 +246,7 @@ fn cancelled_wait_and_join_keep_live_admission() {
                     Err(RetainedConfigError::Indeterminate)
                 );
             let join_pending = {
-                let mut shutdown = Box::pin(operation.cancel_and_join());
+                let mut shutdown = std::pin::pin!(operation.cancel_and_join());
                 poll_once(shutdown.as_mut()).await.is_pending()
             };
             let retry_owned =
@@ -305,7 +305,7 @@ fn expired_wait_keeps_actual_worker_until_join() {
             let cancelled = operation.work.cancelled.load(Ordering::Acquire);
             let held = lock_held(&path) && ADMISSION_GATE.available_permits() == 3;
             let join_pending = {
-                let mut shutdown = Box::pin(operation.cancel_and_join());
+                let mut shutdown = std::pin::pin!(operation.cancel_and_join());
                 poll_once(shutdown.as_mut()).await.is_pending()
             };
             hold.release();
@@ -478,7 +478,7 @@ fn cancelled_disposal_join_keeps_connection_lock_and_slot() {
             let cleanup_owned = matches!(&operation.state, OpenState::Discarding(_));
             let close_held = lock_held(&path) && ADMISSION_GATE.available_permits() == 3;
             let retry_pending = {
-                let mut shutdown = Box::pin(operation.cancel_and_join());
+                let mut shutdown = std::pin::pin!(operation.cancel_and_join());
                 poll_once(shutdown.as_mut()).await.is_pending()
             };
             closing.release();
@@ -633,7 +633,7 @@ fn four_held_workers_exhaust_admission_until_actual_retirement() {
             };
             let mut joins_pending = true;
             for operation in &mut operations {
-                let mut shutdown = Box::pin(operation.cancel_and_join());
+                let mut shutdown = std::pin::pin!(operation.cancel_and_join());
                 joins_pending &= poll_once(shutdown.as_mut()).await.is_pending();
             }
             let charged_after_cancel = ADMISSION_GATE.available_permits() == 0;

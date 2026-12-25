@@ -59,13 +59,21 @@ const RESTORE_SCAN_PAYLOAD_SQL: &str = r#"
     WHERE tenant = ?1 AND nf_kind = ?2 AND key_type = ?3 AND stable_id = ?4
 "#;
 
-struct RestoreScanProgressGuard<'a> {
-    connection: &'a Connection,
+pub(super) struct RestoreScanProgressGuard<'a> {
+    connection: &'a mut Connection,
     operation_interrupted: Arc<AtomicBool>,
 }
 
+impl std::ops::Deref for RestoreScanProgressGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.connection
+    }
+}
+
 impl RestoreScanProgressGuard<'_> {
-    fn classify_result<T>(
+    pub(super) fn classify_result<T>(
         &self,
         result: Result<T, StoreError>,
         profile: RestoreScanValidationProfile,
@@ -106,8 +114,8 @@ fn restore_scan_callback_limit_reached(previous_callbacks: usize, max_callbacks:
     previous_callbacks.saturating_add(1) >= max_callbacks
 }
 
-fn install_restore_scan_progress_budget(
-    conn: &Connection,
+pub(super) fn install_restore_scan_progress_budget(
+    conn: &mut Connection,
     cancellation: Arc<AtomicBool>,
     operation_deadline: SqliteWorkDeadline,
 ) -> RestoreScanProgressGuard<'_> {
@@ -1216,8 +1224,9 @@ pub(crate) fn select_restore_scan_candidates(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn scan_restore_records_sync(
-    conn: &Connection,
+    conn: &mut Connection,
     request: RestoreScanRequest,
     now: Timestamp,
     cancellation: Arc<AtomicBool>,
@@ -1231,7 +1240,7 @@ pub(crate) fn scan_restore_records_sync(
         operation_deadline.clone(),
     );
     let result = scan_restore_records_with_progress_sync(
-        conn,
+        &progress_guard,
         request,
         now,
         cancellation,
@@ -1241,7 +1250,7 @@ pub(crate) fn scan_restore_records_sync(
     progress_guard.classify_result(result, profile)
 }
 
-fn scan_restore_records_with_progress_sync(
+pub(super) fn scan_restore_records_with_progress_sync(
     conn: &Connection,
     request: RestoreScanRequest,
     now: Timestamp,
@@ -1832,15 +1841,15 @@ mod tests {
 
     #[test]
     fn restore_scan_progress_budget_interrupts_and_is_removed_afterward() {
-        let conn = Connection::open_in_memory().expect("in-memory SQLite");
+        let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
         let guard = install_restore_scan_progress_budget(
-            &conn,
+            &mut conn,
             Arc::new(AtomicBool::new(false)),
             crate::sqlite::SqliteWorkDeadline::RealTime(
                 std::time::Instant::now() + Duration::from_secs(5),
             ),
         );
-        let error = conn
+        let error = guard
             .query_row(
                 r#"
                 WITH RECURSIVE numbers(value) AS (
@@ -1870,7 +1879,7 @@ mod tests {
     #[tokio::test]
     async fn consensus_restore_real_row_budget_remains_terminal_when_caller_cancels() {
         let backend = crate::sqlite::SqliteSessionBackend::in_memory().unwrap();
-        let conn = backend.conn.lock().await;
+        let mut conn = backend.conn.lock().await;
         conn.execute(
             "INSERT INTO session_records VALUES (?1, 'upf', 'pdu-session', ?2, \
              1, 'owner', 1, 'critical', 'state', NULL, X'00', 0)",
@@ -1897,7 +1906,7 @@ mod tests {
         }))
         .unwrap();
         let result = scan_restore_records_sync(
-            &conn,
+            &mut conn,
             RestoreScanRequest::all(1),
             Timestamp::from_str("2026-08-25T00:00:00Z").unwrap(),
             Arc::clone(&cancellation),
@@ -1915,11 +1924,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn consensus_restore_metadata_exhaustion_remains_terminal_after_caller_expiry() {
         for cancel in [false, true] {
-            let conn = Connection::open_in_memory().expect("in-memory SQLite");
+            let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
             let cancellation = Arc::new(AtomicBool::new(false));
             let budget = Duration::from_millis(20);
             let guard = install_restore_scan_progress_budget(
-                &conn,
+                &mut conn,
                 Arc::clone(&cancellation),
                 SqliteWorkDeadline::tokio(tokio::time::Instant::now() + budget),
             );
@@ -1947,15 +1956,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn consensus_restore_deadline_during_sqlite_progress_is_retryable() {
-        let conn = Connection::open_in_memory().expect("in-memory SQLite");
+        let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
         let budget = Duration::from_millis(20);
         let guard = install_restore_scan_progress_budget(
-            &conn,
+            &mut conn,
             Arc::new(AtomicBool::new(false)),
             SqliteWorkDeadline::tokio(tokio::time::Instant::now() + budget),
         );
         tokio::time::advance(budget).await;
-        let result = conn
+        let result = guard
             .query_row(
                 "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL \
                  SELECT n + 1 FROM numbers WHERE n < 100000000) SELECT SUM(n) FROM numbers",
@@ -1976,14 +1985,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn consensus_restore_deadline_after_fixed_work_exhaustion_keeps_terminal_error() {
-        let conn = Connection::open_in_memory().expect("in-memory SQLite");
+        let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
         let budget = Duration::from_secs(5);
         let guard = install_restore_scan_progress_budget(
-            &conn,
+            &mut conn,
             Arc::new(AtomicBool::new(false)),
             SqliteWorkDeadline::tokio(tokio::time::Instant::now() + budget),
         );
-        let result = conn
+        let result = guard
             .query_row(
                 "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL \
                  SELECT n + 1 FROM numbers WHERE n < 100000000) SELECT SUM(n) FROM numbers",
@@ -2013,16 +2022,16 @@ mod tests {
 
     #[test]
     fn restore_scan_progress_budget_observes_external_cancellation() {
-        let conn = Connection::open_in_memory().expect("in-memory SQLite");
+        let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
         let cancellation = Arc::new(AtomicBool::new(true));
         let guard = install_restore_scan_progress_budget(
-            &conn,
+            &mut conn,
             cancellation,
             crate::sqlite::SqliteWorkDeadline::RealTime(
                 std::time::Instant::now() + Duration::from_secs(5),
             ),
         );
-        let error = conn
+        let error = guard
             .query_row(
                 r#"
                 WITH RECURSIVE numbers(value) AS (
@@ -2045,13 +2054,13 @@ mod tests {
 
     #[test]
     fn restore_scan_progress_budget_observes_the_outer_absolute_deadline() {
-        let conn = Connection::open_in_memory().expect("in-memory SQLite");
+        let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
         let guard = install_restore_scan_progress_budget(
-            &conn,
+            &mut conn,
             Arc::new(AtomicBool::new(false)),
             SqliteWorkDeadline::RealTime(std::time::Instant::now()),
         );
-        let error = conn
+        let error = guard
             .query_row(
                 r#"
                 WITH RECURSIVE numbers(value) AS (
@@ -2074,26 +2083,27 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_clock_restore_progress_follows_the_outer_tokio_deadline() {
-        let conn = Connection::open_in_memory().expect("in-memory SQLite");
+        let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
         tokio::time::pause();
         let frozen = tokio::time::Instant::now();
         let budget = Duration::from_millis(20);
         std::thread::sleep(Duration::from_millis(40));
         let guard = install_restore_scan_progress_budget(
-            &conn,
+            &mut conn,
             Arc::new(AtomicBool::new(false)),
             SqliteWorkDeadline::tokio(frozen + budget),
         );
         let sql = "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL \
                    SELECT n + 1 FROM numbers WHERE n < 10000) SELECT SUM(n) FROM numbers";
         assert_eq!(
-            conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+            guard
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
                 .expect("real setup time cannot expire the frozen caller"),
             50_005_000
         );
         assert_eq!(tokio::time::Instant::now(), frozen);
         tokio::time::advance(budget).await;
-        let error = conn
+        let error = guard
             .query_row(sql, [], |row| row.get::<_, i64>(0))
             .expect_err("the progress hook must observe the advanced caller deadline");
         assert_eq!(
@@ -2105,12 +2115,12 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_clock_restore_query_keeps_its_independent_wall_time_cap() {
-        let conn = Connection::open_in_memory().expect("in-memory SQLite");
+        let mut conn = Connection::open_in_memory().expect("in-memory SQLite");
         tokio::time::pause();
         let frozen = tokio::time::Instant::now();
         let deadline = SqliteWorkDeadline::tokio(frozen + Duration::from_secs(5));
         let guard = install_restore_scan_progress_budget(
-            &conn,
+            &mut conn,
             Arc::new(AtomicBool::new(false)),
             deadline.clone(),
         );
@@ -2122,7 +2132,7 @@ mod tests {
             !deadline.is_elapsed(),
             "the caller's budget is still frozen"
         );
-        let error = conn
+        let error = guard
             .query_row(
                 "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL \
              SELECT n + 1 FROM numbers WHERE n < 10000) SELECT SUM(n) FROM numbers",

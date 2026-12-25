@@ -263,7 +263,7 @@ fn fixture_dispatch_wait_parks_without_self_waking() {
     assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
     drop(cancelled);
     service.record_call(SessionConsumerRequestId::from_bytes([2; 16]));
-    let mut replacement = Box::pin(service.wait_until_entered(2));
+    let mut replacement = std::pin::pin!(service.wait_until_entered(2));
     assert!(std::future::Future::poll(replacement.as_mut(), &mut context).is_ready());
     assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
     assert_eq!(service.calls.load(Ordering::SeqCst), 2);
