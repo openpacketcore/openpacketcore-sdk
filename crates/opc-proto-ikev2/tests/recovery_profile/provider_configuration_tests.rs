@@ -277,6 +277,7 @@ async fn kms_certificate_configuration_during_recovery_deletes_and_releases_noth
     use tokio_rustls::rustls;
     let generated = rcgen::generate_simple_self_signed(vec!["kms.example".into()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+    #[allow(deprecated)]
     let crypto = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(crypto.clone())
         .with_safe_default_protocol_versions()

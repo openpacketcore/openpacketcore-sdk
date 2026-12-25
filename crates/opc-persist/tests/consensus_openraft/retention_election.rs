@@ -302,11 +302,11 @@ impl RetentionElection {
         // Observe its result without coupling it to host scheduling latency.
         let election = async {
             loop {
-                for index in 0..3 {
+                for (index, store) in cluster.stores.iter().enumerate().take(3) {
                     if index == original_leader {
                         continue;
                     }
-                    let state = cluster.stores[index].status();
+                    let state = store.status();
                     if state.term > old_term
                         && state.leader_id == Some(state.node_id)
                         && state.node_id != old_id

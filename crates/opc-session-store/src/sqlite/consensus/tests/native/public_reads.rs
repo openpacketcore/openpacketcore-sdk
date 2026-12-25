@@ -25,7 +25,7 @@ fn sql_scan(
     now: Timestamp,
 ) -> Result<RestoreScanPage, StoreError> {
     ops::scan_restore_records_sync(
-        &backend.conn.blocking_lock(),
+        &mut backend.conn.blocking_lock(),
         request,
         now,
         Arc::new(AtomicBool::new(false)),

@@ -4635,7 +4635,7 @@ async fn run_consensus_log_prune_lane(
                 return (connection, Err(ConsensusLogPruneTurnError::Interrupted));
             }
             let result = prune_consensus_log_turn_sync(
-                &connection,
+                &mut connection,
                 &source_for_turn,
                 identity,
                 &expected_members_for_turn,
@@ -4852,12 +4852,20 @@ struct ConsensusLogPruneTurnControl {
 /// The worker opens an owning connection; rusqlite's rejection of hooks on
 /// borrowed raw handles is therefore an invariant violation here.
 struct ConsensusLogPruneProgressGuard<'a> {
-    conn: &'a Connection,
+    conn: &'a mut Connection,
+}
+
+impl std::ops::Deref for ConsensusLogPruneProgressGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
 }
 
 impl<'a> ConsensusLogPruneProgressGuard<'a> {
     fn install(
-        conn: &'a Connection,
+        conn: &'a mut Connection,
         stopping: Arc<AtomicBool>,
         primary_writers: Arc<AtomicUsize>,
         observed_preemption: Arc<AtomicBool>,
@@ -4900,7 +4908,7 @@ impl Drop for ConsensusLogPruneProgressGuard<'_> {
 }
 
 fn prune_consensus_log_turn_sync(
-    conn: &Connection,
+    conn: &mut Connection,
     source: &crate::consensus::snapshot::PinnedSqliteFile,
     identity: SessionConsensusIdentity,
     expected_members: &BTreeSet<SessionConsensusNodeId>,
@@ -4917,7 +4925,7 @@ fn prune_consensus_log_turn_sync(
         control.turn_gate.clone(),
     );
     let pre_transaction = (|| {
-        verify_proactive_checkpoint_connection(conn, source)
+        verify_proactive_checkpoint_connection(&progress, source)
             .map_err(consensus_log_prune_permanent)?;
         // Recheck after publication and handler installation. A primary that
         // arrived during that handoff must yield before BEGIN IMMEDIATE.
@@ -4931,7 +4939,7 @@ fn prune_consensus_log_turn_sync(
     // append. Prove that physical work exists with read-only statements before
     // taking SQLite's singleton writer transaction; a pristine store must not
     // manufacture writer contention merely to discover an empty purge floor.
-    let backlog_exists = consensus_log_prune_backlog_exists_sync(conn, identity);
+    let backlog_exists = consensus_log_prune_backlog_exists_sync(&progress, identity);
     let backlog_exists = match backlog_exists {
         Ok(backlog_exists) => backlog_exists,
         Err(error) => {
@@ -4951,34 +4959,126 @@ fn prune_consensus_log_turn_sync(
         drop(progress);
         return Err(error);
     }
-    let begin = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
-    #[cfg(all(test, target_os = "linux"))]
-    let begin = begin.and_then(|mut tx| {
-        let synthetic_interrupt = control.turn_gate.as_deref().is_some_and(|gate| {
-            if gate.point
-                != ConsensusLogPruneTurnGatePoint::AfterBeginSuccessBeforeSyntheticInterrupt
-            {
-                return false;
+    enum TurnOutcome {
+        BeginFailed(rusqlite::Error),
+        Committed(ConsensusLogPruneTurnCompletion),
+        CommitFailed(ConsensusLogPruneTurnError),
+        Failed(ConsensusLogPruneTurnError),
+    }
+    let outcome = {
+        let begin = Transaction::new_unchecked(&progress, TransactionBehavior::Immediate);
+        #[cfg(all(test, target_os = "linux"))]
+        let begin = begin.and_then(|mut tx| {
+            let synthetic_interrupt = control.turn_gate.as_deref().is_some_and(|gate| {
+                if gate.point
+                    != ConsensusLogPruneTurnGatePoint::AfterBeginSuccessBeforeSyntheticInterrupt
+                {
+                    return false;
+                }
+                gate.wait_at(
+                    ConsensusLogPruneTurnGatePoint::AfterBeginSuccessBeforeSyntheticInterrupt,
+                )
+            });
+            if synthetic_interrupt {
+                // This seam reaches the early-BEGIN error arm while preserving
+                // the real transaction SQLite has just opened. It models the
+                // observed Err + !autocommit postcondition without claiming an
+                // opcode-timing reproduction across SQLite builds.
+                tx.set_drop_behavior(DropBehavior::Ignore);
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                    None,
+                ))
+            } else {
+                Ok(tx)
             }
-            gate.wait_at(ConsensusLogPruneTurnGatePoint::AfterBeginSuccessBeforeSyntheticInterrupt)
         });
-        if synthetic_interrupt {
-            // This seam reaches the early-BEGIN error arm while preserving
-            // the real transaction SQLite has just opened. It models the
-            // observed Err + !autocommit postcondition without claiming an
-            // opcode-timing reproduction across SQLite builds.
-            tx.set_drop_behavior(DropBehavior::Ignore);
-            Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
-                None,
-            ))
-        } else {
-            Ok(tx)
+        match begin {
+            Err(error) => TurnOutcome::BeginFailed(error),
+            Ok(mut tx) => {
+                let result = (|| {
+                    #[cfg(all(test, target_os = "linux"))]
+                    if control
+                        .turn_gate
+                        .as_deref()
+                        .is_some_and(ConsensusLogPruneTurnGate::wait_after_writer_acquired)
+                    {
+                        return Err(ConsensusLogPruneTurnError::Interrupted);
+                    }
+                    preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
+                    #[cfg(all(test, target_os = "linux"))]
+                    if let Some(gate) = control.turn_gate.as_deref() {
+                        gate.wait_at(ConsensusLogPruneTurnGatePoint::BeforeAuthorityRead);
+                    }
+                    validate_durable_authority_for_raw_access(
+                        &tx,
+                        identity,
+                        ConsensusAuthorityProfile::FixedImmutable,
+                        expected_members,
+                        expected_bindings,
+                        fixed_placement_policy,
+                    )
+                    .map_err(consensus_log_prune_permanent)?;
+                    preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
+                    #[cfg(all(test, target_os = "linux"))]
+                    if let Some(gate) = control.turn_gate.as_deref() {
+                        gate.wait_at(ConsensusLogPruneTurnGatePoint::BeforeReadPurged);
+                    }
+                    let Some(floor) = read_purged_for_prune_sync(&tx, identity)? else {
+                        preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
+                        return Ok(ConsensusLogPruneTurnCompletion {
+                            more: false,
+                            rows_deleted: 0,
+                            encoded_bytes_deleted: 0,
+                        });
+                    };
+                    preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
+                    // This is intentionally inside the IMMEDIATE transaction and after
+                    // the fixed-topology proof: a live file-backed worker must never use
+                    // a stale or numerically-only floor to authorize a physical delete.
+                    validate_exact_log_prune_lineage_in_tx(&tx, identity, &floor)
+                        .map_err(consensus_log_prune_permanent)?;
+                    preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
+                    let completion = prune_consensus_log_rows_in_tx(
+                        &tx,
+                        &floor,
+                        control.primary_writers.as_ref(),
+                        #[cfg(all(test, target_os = "linux"))]
+                        control.turn_gate.as_deref(),
+                    )?;
+                    verify_proactive_checkpoint_connection(&progress, source)
+                        .map_err(consensus_log_prune_permanent)?;
+                    preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
+                    #[cfg(all(test, target_os = "linux"))]
+                    if let Some(gate) = control.turn_gate.as_deref() {
+                        gate.wait_at(ConsensusLogPruneTurnGatePoint::BeforeCommit);
+                    }
+                    Ok(completion)
+                })();
+                match result {
+                    Ok(completion) => {
+                        let commit = tx
+                            .execute_batch("COMMIT")
+                            .map_err(|error| classify_consensus_log_prune_sqlite_error(&error));
+                        tx.set_drop_behavior(DropBehavior::Ignore);
+                        match commit {
+                            Ok(()) => TurnOutcome::Committed(completion),
+                            Err(error) => TurnOutcome::CommitFailed(error),
+                        }
+                    }
+                    Err(error) => {
+                        // A progress callback may have interrupted an SQLite VM. Remove
+                        // it before the rollback/transaction drop so cleanup itself is
+                        // never interrupted and cannot strand the write lock.
+                        tx.set_drop_behavior(DropBehavior::Ignore);
+                        TurnOutcome::Failed(error)
+                    }
+                }
+            }
         }
-    });
-    let mut tx = match begin {
-        Ok(tx) => tx,
-        Err(error) => {
+    };
+    let result = match outcome {
+        TurnOutcome::BeginFailed(error) => {
             // SQLite can report an interrupted BEGIN after it has opened the
             // transaction. Keep primary interrupt delivery closed while the
             // progress callback is removed and restore autocommit before the
@@ -4993,100 +5093,17 @@ fn prune_consensus_log_turn_sync(
             rollback.map_err(|_| ConsensusLogPruneTurnError::Permanent)?;
             return Err(classify_consensus_log_prune_sqlite_error(&error));
         }
-    };
-    let result = (|| {
-        #[cfg(all(test, target_os = "linux"))]
-        if control
-            .turn_gate
-            .as_deref()
-            .is_some_and(ConsensusLogPruneTurnGate::wait_after_writer_acquired)
-        {
-            return Err(ConsensusLogPruneTurnError::Interrupted);
+        TurnOutcome::Committed(completion) => {
+            drop(progress);
+            Ok(completion)
         }
-        preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some(gate) = control.turn_gate.as_deref() {
-            gate.wait_at(ConsensusLogPruneTurnGatePoint::BeforeAuthorityRead);
-        }
-        validate_durable_authority_for_raw_access(
-            &tx,
-            identity,
-            ConsensusAuthorityProfile::FixedImmutable,
-            expected_members,
-            expected_bindings,
-            fixed_placement_policy,
-        )
-        .map_err(consensus_log_prune_permanent)?;
-        preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some(gate) = control.turn_gate.as_deref() {
-            gate.wait_at(ConsensusLogPruneTurnGatePoint::BeforeReadPurged);
-        }
-        let Some(floor) = read_purged_for_prune_sync(&tx, identity)? else {
-            preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
-            return Ok(ConsensusLogPruneTurnCompletion {
-                more: false,
-                rows_deleted: 0,
-                encoded_bytes_deleted: 0,
-            });
-        };
-        preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
-        // This is intentionally inside the IMMEDIATE transaction and after
-        // the fixed-topology proof: a live file-backed worker must never use
-        // a stale or numerically-only floor to authorize a physical delete.
-        validate_exact_log_prune_lineage_in_tx(&tx, identity, &floor)
-            .map_err(consensus_log_prune_permanent)?;
-        preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
-        let completion = prune_consensus_log_rows_in_tx(
-            &tx,
-            &floor,
-            control.primary_writers.as_ref(),
-            #[cfg(all(test, target_os = "linux"))]
-            control.turn_gate.as_deref(),
-        )?;
-        verify_proactive_checkpoint_connection(conn, source)
-            .map_err(consensus_log_prune_permanent)?;
-        preempt_consensus_log_prune_if_requested(control.primary_writers.as_ref())?;
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some(gate) = control.turn_gate.as_deref() {
-            gate.wait_at(ConsensusLogPruneTurnGatePoint::BeforeCommit);
-        }
-        Ok(completion)
-    })();
-    let result = match result {
-        Ok(completion) => {
-            let commit = tx
-                .execute_batch("COMMIT")
-                .map_err(|error| classify_consensus_log_prune_sqlite_error(&error));
-            tx.set_drop_behavior(DropBehavior::Ignore);
-            if commit.is_err() {
-                let interrupt_delivery = control
-                    .interrupt_delivery
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                drop(progress);
-                let rollback = rollback_consensus_log_prune_transaction(conn);
-                drop(tx);
-                drop(interrupt_delivery);
-                rollback.map_err(|_| ConsensusLogPruneTurnError::Permanent)?;
-            } else {
-                drop(progress);
-                drop(tx);
-            }
-            commit.map(|()| completion)
-        }
-        Err(error) => {
-            // A progress callback may have interrupted an SQLite VM. Remove
-            // it before the rollback/transaction drop so cleanup itself is
-            // never interrupted and cannot strand the write lock.
-            tx.set_drop_behavior(DropBehavior::Ignore);
+        TurnOutcome::CommitFailed(error) | TurnOutcome::Failed(error) => {
             let interrupt_delivery = control
                 .interrupt_delivery
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             drop(progress);
             let rollback = rollback_consensus_log_prune_transaction(conn);
-            drop(tx);
             drop(interrupt_delivery);
             rollback.map_err(|_| ConsensusLogPruneTurnError::Permanent)?;
             Err(error)
@@ -36874,7 +36891,21 @@ fn validate_snapshot_compaction_foreign_keys_sync(conn: &Connection) -> io::Resu
     Ok(())
 }
 
-struct SnapshotCompactionProgressGuard<'a>(&'a Connection);
+struct SnapshotCompactionProgressGuard<'a>(&'a mut Connection);
+
+impl std::ops::Deref for SnapshotCompactionProgressGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for SnapshotCompactionProgressGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
 
 // Compaction opens an owning destination connection and retains it through
 // this guard. Hook removal cannot encounter a borrowed raw SQLite handle.
@@ -36887,7 +36918,7 @@ impl Drop for SnapshotCompactionProgressGuard<'_> {
 }
 
 fn install_snapshot_compaction_foreground_pacer(
-    conn: &Connection,
+    conn: &mut Connection,
     foreground_pacer: ConsensusSnapshotForegroundPacer,
 ) -> SnapshotCompactionProgressGuard<'_> {
     install_snapshot_compaction_progress_handler(conn, move || {
@@ -36897,7 +36928,7 @@ fn install_snapshot_compaction_foreground_pacer(
 }
 
 fn install_snapshot_compaction_progress_handler(
-    conn: &Connection,
+    conn: &mut Connection,
     progress: impl FnMut() -> bool + Send + 'static,
 ) -> SnapshotCompactionProgressGuard<'_> {
     conn.progress_handler(SNAPSHOT_COMPACTION_FOREGROUND_PROGRESS_OPS, Some(progress))
@@ -36943,14 +36974,14 @@ fn compact_pinned_snapshot_database_inner_sync(
     foreground_pacer: &ConsensusSnapshotForegroundPacer,
 ) -> io::Result<()> {
     let settings = snapshot_compaction_source_settings_sync(source)?;
-    let destination = open_empty_pinned_snapshot_compaction_database(
+    let mut destination = open_empty_pinned_snapshot_compaction_database(
         compacted,
         settings.page_size,
         settings.auto_vacuum,
     )?;
     disable_snapshot_database_journal_sync(&destination)?;
-    let _progress =
-        install_snapshot_compaction_foreground_pacer(&destination, foreground_pacer.clone());
+    let destination =
+        install_snapshot_compaction_foreground_pacer(&mut destination, foreground_pacer.clone());
     destination
         .execute_batch("PRAGMA foreign_keys = OFF;")
         .map_err(db_error)?;
@@ -44257,7 +44288,7 @@ mod tests {
 
     #[test]
     fn snapshot_compaction_progress_guard_never_interrupts_and_removes_its_callback() {
-        let connection = Connection::open_in_memory().expect("open progress-handler fixture");
+        let mut connection = Connection::open_in_memory().expect("open progress-handler fixture");
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&calls);
         let query = "WITH RECURSIVE sequence(value) AS (\
@@ -44266,11 +44297,11 @@ mod tests {
                      FROM sequence AS left CROSS JOIN sequence AS right";
 
         {
-            let _guard = install_snapshot_compaction_progress_handler(&connection, move || {
+            let guard = install_snapshot_compaction_progress_handler(&mut connection, move || {
                 handler_calls.fetch_add(1, Ordering::Relaxed);
                 false
             });
-            let _: i64 = connection
+            let _: i64 = guard
                 .query_row(query, [], |row| row.get(0))
                 .expect("noninterrupting compaction progress callback");
         }
@@ -46214,11 +46245,11 @@ mod tests {
 
     #[test]
     fn consensus_log_prune_progress_guard_preempts_the_next_sqlite_vm_step() {
-        let conn = Connection::open_in_memory().expect("open prune progress fixture");
+        let mut conn = Connection::open_in_memory().expect("open prune progress fixture");
         let primary_writers = Arc::new(AtomicUsize::new(0));
         let observed_preemption = Arc::new(AtomicBool::new(false));
         let guard = ConsensusLogPruneProgressGuard::install(
-            &conn,
+            &mut conn,
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&primary_writers),
             Arc::clone(&observed_preemption),
@@ -46226,7 +46257,7 @@ mod tests {
             None,
         );
         primary_writers.store(1, Ordering::Release);
-        let error = conn
+        let error = guard
             .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
             .expect_err("the production progress predicate interrupts the next VM step");
         drop(guard);
@@ -48660,7 +48691,7 @@ mod tests {
         let mut measured = Vec::new();
         for rows in [1_800_u16, 18_000] {
             let backend = SqliteSessionBackend::in_memory().unwrap();
-            let conn = backend.conn.blocking_lock();
+            let mut conn = backend.conn.blocking_lock();
             initialize_schema(&conn, identity(), &expected_members()).unwrap();
             activate_protected_roster_schema_sync(&conn).unwrap();
             let retained_at = Timestamp::from_str("2026-01-01T00:00:00Z").unwrap();
@@ -48685,6 +48716,7 @@ mod tests {
             assert_eq!(occupancy.tombstone_reservations, 0);
             let before = conn.total_changes();
             let observation = roster_work_observer::WorkObservation::new(identity());
+            roster_work_observer::install_sqlite_observer(&mut conn);
             // A no-op turn must not scan every young retained row to discover
             // that no tombstone exists. This isolates the query cost from Raft,
             // filesystem service and shutdown; signed fleet proofs cover them.
@@ -51048,7 +51080,7 @@ mod tests {
     #[test]
     fn aggregate_roster_schema_validation_is_select_only() {
         let backend = SqliteSessionBackend::in_memory().expect("backend");
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         initialize_schema(&conn, identity(), &expected_members()).expect("consensus schema");
         let writes = Arc::new(AtomicUsize::new(0));
         let observed_writes = Arc::clone(&writes);
@@ -51153,7 +51185,7 @@ mod tests {
         let target_bytes_before = std::fs::read(&target_path).expect("read target before install");
         let source_bytes_before =
             std::fs::read(&snapshot_path).expect("read source before install");
-        let conn = Connection::open(&target_path).expect("reopen corrupt target for install");
+        let mut conn = Connection::open(&target_path).expect("reopen corrupt target for install");
         apply_pragma_profile(&conn, false, true).expect("configure target install connection");
         let target_schema_before = conn
             .prepare(
@@ -51456,12 +51488,8 @@ mod tests {
                 Duration::from_secs(1),
                 diagnostics.wait_for_maintenance_for_test(|| {
                     let snapshot = diagnostics.snapshot();
-                    if snapshot.consensus_log_prune_drained_turns == 1
+                    snapshot.consensus_log_prune_drained_turns == 1
                         || snapshot.consensus_log_prune_degraded
-                    {
-                        return true;
-                    }
-                    false
                 }),
             )
             .await
@@ -51533,12 +51561,8 @@ mod tests {
                 Duration::from_secs(1),
                 diagnostics.wait_for_maintenance_for_test(|| {
                     let snapshot = diagnostics.snapshot();
-                    if snapshot.consensus_log_prune_drained_turns == 1
+                    snapshot.consensus_log_prune_drained_turns == 1
                         || snapshot.consensus_log_prune_degraded
-                    {
-                        return true;
-                    }
-                    false
                 }),
             )
             .await
@@ -51568,10 +51592,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(1),
             diagnostics.wait_for_maintenance_for_test(|| {
-                if diagnostics.snapshot().consensus_log_prune_busy_retries == 1 {
-                    return true;
-                }
-                false
+                diagnostics.snapshot().consensus_log_prune_busy_retries == 1
             }),
         )
         .await
@@ -51636,10 +51657,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(1),
             diagnostics.wait_for_maintenance_for_test(|| {
-                if diagnostics.snapshot().consensus_log_prune_drained_turns == 1 {
-                    return true;
-                }
-                false
+                diagnostics.snapshot().consensus_log_prune_drained_turns == 1
             }),
         )
         .await
@@ -53729,12 +53747,8 @@ mod tests {
             Duration::from_secs(1),
             diagnostics.wait_for_maintenance_for_test(|| {
                 let snapshot = diagnostics.snapshot();
-                if snapshot.consensus_log_prune_attempts >= 1
+                snapshot.consensus_log_prune_attempts >= 1
                     && diagnostics.consensus_log_prune_gauges_for_test().0 == 0
-                {
-                    return true;
-                }
-                false
             }),
         )
         .await
@@ -60645,7 +60659,7 @@ mod tests {
     #[test]
     fn fenced_transition_namespace_validation_rejects_missing_point_index_without_scanning_rows() {
         let backend = SqliteSessionBackend::in_memory().expect("backend");
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         initialize_schema(&conn, identity(), &expected_members()).expect("consensus schema");
         let request = fenced_transition_request(0xF5, "fenced-owner");
         apply_entries_sync(
@@ -62165,7 +62179,7 @@ LIMIT 20000;
     #[test]
     fn fenced_transition_v2_projection_batch_reuses_one_schema_audit_and_one_receipt_probe() {
         let backend = SqliteSessionBackend::in_memory().expect("backend");
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         initialize_schema(&conn, identity(), &expected_members()).expect("consensus schema");
         let activation = fenced_transition_v2_request(0xA7, 1, "v2-projection-batch-activation");
         apply_entries_sync(
@@ -62517,7 +62531,7 @@ LIMIT 20000;
     fn fenced_transition_v2_projection_maximum_closed_epoch_batch_audits_once_and_probes_each_item()
     {
         let backend = SqliteSessionBackend::in_memory().expect("backend");
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         initialize_schema(&conn, identity(), &expected_members()).expect("consensus schema");
         apply_entries_sync(&conn, identity(), &backend.caps, vec![membership_entry()])
             .expect("form membership");
@@ -66201,7 +66215,7 @@ BEGIN IMMEDIATE;
         )
         .expect("pinned V2 snapshot");
         let target = SqliteSessionBackend::in_memory().expect("recovery target");
-        let conn = target.conn.lock().await;
+        let mut conn = target.conn.lock().await;
         initialize_schema(&conn, identity(), &expected_members()).expect("target schema");
         install_snapshot_database_from_pinned_with_authority_sync(
             &conn,
@@ -70183,7 +70197,7 @@ BEGIN IMMEDIATE;
         let directory = tempfile::tempdir().expect("projection database directory");
         let path = directory.path().join("projection.sqlite");
         let backend = SqliteSessionBackend::open(&path).expect("projection backend");
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         initialize_schema(&conn, identity(), &expected_members()).expect("consensus schema");
         apply_entries_sync(&conn, identity(), &backend.caps, vec![membership_entry()])
             .expect("apply fixture membership");
@@ -70278,7 +70292,7 @@ BEGIN IMMEDIATE;
     #[ignore = "release-profile membership query cost diagnosis for SDK-741"]
     fn membership_projection_query_cost_diagnostic() {
         let backend = SqliteSessionBackend::in_memory().expect("diagnostic backend");
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         initialize_schema(&conn, identity(), &expected_members()).expect("consensus schema");
         apply_entries_sync(&conn, identity(), &backend.caps, vec![membership_entry()])
             .expect("apply fixture membership");
@@ -74783,7 +74797,7 @@ BEGIN IMMEDIATE;
         };
 
         let target = SqliteSessionBackend::in_memory().expect("target backend");
-        let target_conn = target.conn.lock().await;
+        let mut target_conn = target.conn.lock().await;
         initialize_schema(&target_conn, identity, &expected).expect("target consensus schema");
         let byte_length = std::fs::metadata(&snapshot_path)
             .expect("snapshot metadata")
@@ -74800,7 +74814,7 @@ BEGIN IMMEDIATE;
         .expect("install snapshot");
 
         let stale = ops::scan_restore_records_sync(
-            &target_conn,
+            &mut target_conn,
             RestoreScanRequest {
                 scope: scope.clone(),
                 cursor: Some(source_cursor),
@@ -74816,7 +74830,7 @@ BEGIN IMMEDIATE;
         .expect_err("snapshot install creates a new cursor incarnation");
         assert_eq!(stale, StoreError::RestoreScanCursorStale);
         let first_page = ops::scan_restore_records_sync(
-            &target_conn,
+            &mut target_conn,
             RestoreScanRequest {
                 scope,
                 cursor: None,
@@ -74847,7 +74861,7 @@ BEGIN IMMEDIATE;
         .expect("target-local cursor");
 
         let second_target = SqliteSessionBackend::in_memory().expect("second target backend");
-        let second_target_conn = second_target.conn.lock().await;
+        let mut second_target_conn = second_target.conn.lock().await;
         initialize_schema(&second_target_conn, identity, &expected)
             .expect("second target consensus schema");
         install_snapshot_database_sync(
@@ -74866,7 +74880,7 @@ BEGIN IMMEDIATE;
         assert_ne!(target_epoch, second_epoch);
         assert_ne!(*target_cursor_key, *second_cursor_key);
         let cross_node = ops::scan_restore_records_sync(
-            &second_target_conn,
+            &mut second_target_conn,
             RestoreScanRequest {
                 scope: RestoreScanScope::all(),
                 cursor: Some(target_cursor),
@@ -78393,7 +78407,7 @@ BEGIN IMMEDIATE;
     #[test]
     fn fenced_transition_v2_max_batch_advances_history_with_one_row_update() {
         let backend = SqliteSessionBackend::in_memory().expect("backend");
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         initialize_schema(&conn, identity(), &expected_members()).expect("consensus schema");
         let activation = fenced_transition_v2_request(0xA7, 1, "v2-max-batch-cas-activation");
         apply_entries_sync(

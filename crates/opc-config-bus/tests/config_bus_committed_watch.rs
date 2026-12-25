@@ -292,7 +292,7 @@ async fn clear_failure_leaves_the_fenced_tail_permanently_invisible() {
         .watch_committed(ConfigVersion::INITIAL)
         .await
         .expect("watch cleared prefix");
-    let mut next = Box::pin(watch.next());
+    let mut next = std::pin::pin!(watch.next());
     tokio::task::yield_now().await;
 
     commit(&bus, "fenced-tail").await;

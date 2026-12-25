@@ -476,6 +476,7 @@ fn validate_leaf_chains_to_bundle(
     let leaf = cert_chain
         .first()
         .ok_or(IdentityReloadError::MalformedSpiffeId)?;
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let now = UnixTime::now();
     if matches!(
@@ -513,6 +514,7 @@ fn validate_private_key_matches_leaf(
     cert_chain: &[CertificateDer<'static>],
     private_key: &PrivateKeyDer<'_>,
 ) -> Result<(), IdentityReloadError> {
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let signing_key = provider
         .key_provider

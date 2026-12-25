@@ -415,7 +415,7 @@ async fn checkpoint_drop_and_shutdown_hold_admission_through_sqlite_close() {
             .connection
             .lock()
             .expect("connection")
-            .as_ref()
+            .as_mut()
             .expect("open")
             .authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
                 let _ = &probe;

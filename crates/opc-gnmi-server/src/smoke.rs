@@ -648,6 +648,7 @@ async fn connect_channel(config: &GnmiSmokeClientConfig) -> Result<Grpc<Channel>
 fn build_client_config(config: &GnmiSmokeClientConfig) -> Result<ClientConfig, GnmiSmokeError> {
     static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
     INIT_CRYPTO.call_once(|| {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();
@@ -676,6 +677,7 @@ fn build_client_config(config: &GnmiSmokeClientConfig) -> Result<ClientConfig, G
             .map_err(|_| GnmiSmokeError::TlsConfig)?;
     }
 
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut client_config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&TLS_PROTOCOL_VERSIONS)

@@ -713,7 +713,7 @@ fn restore_cursor(conn: &rusqlite::Connection) -> RestoreScanCursor {
     .unwrap()
 }
 
-fn reject_restore_cursor(conn: &rusqlite::Connection, cursor: RestoreScanCursor) {
+fn reject_restore_cursor(conn: &mut rusqlite::Connection, cursor: RestoreScanCursor) {
     let error = ops::scan_restore_records_sync(
         conn,
         RestoreScanRequest {
@@ -747,7 +747,7 @@ fn snapshot_install_preserves_original_revision_and_invalidates_source_and_targe
         let target = fixture();
         let backend =
             SqliteSessionBackend::open(target.directory.path().join("source.sqlite")).unwrap();
-        let conn = backend.conn.blocking_lock();
+        let mut conn = backend.conn.blocking_lock();
         let old_cursor = restore_cursor(&conn);
         target
             .wal
@@ -765,18 +765,18 @@ fn snapshot_install_preserves_original_revision_and_invalidates_source_and_targe
         );
         assert_ne!(installed.0, source_state.0);
         assert!(*installed.2 != *source_state.2);
-        reject_restore_cursor(&conn, restore_cursor(&raw));
-        reject_restore_cursor(&conn, old_cursor);
+        reject_restore_cursor(&mut conn, restore_cursor(&raw));
+        reject_restore_cursor(&mut conn, old_cursor);
         if let Some((epoch, key)) = first_target.take() {
             assert_ne!(installed.0, epoch);
             assert!(*installed.2 != key);
-            reject_restore_cursor(&conn, first_cursor.take().unwrap());
+            reject_restore_cursor(&mut conn, first_cursor.take().unwrap());
         } else {
             first_target = Some((installed.0, *installed.2));
             first_cursor = Some(restore_cursor(&conn));
         }
         let page = ops::scan_restore_records_sync(
-            &conn,
+            &mut conn,
             RestoreScanRequest {
                 scope: RestoreScanScope::all(),
                 cursor: None,

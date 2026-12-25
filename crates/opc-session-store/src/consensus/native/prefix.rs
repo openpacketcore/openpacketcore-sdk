@@ -817,12 +817,14 @@ impl VerifiedAppendOwner {
         digests.try_reserve_exact(count).map_err(|_| invalid())?;
         let mut pages = Vec::new();
         pages.try_reserve_exact(page_count).map_err(|_| invalid())?;
-        for page in first.div_ceil(PAGE_BLOCKS)..total.div_ceil(PAGE_BLOCKS) {
+        let first_page = first.div_ceil(PAGE_BLOCKS);
+        let end_page = total.div_ceil(PAGE_BLOCKS);
+        for (offset, slot) in source.pages[first_page..end_page].iter().enumerate() {
             check()?;
-            if source.pages[page].get().is_some() {
+            if slot.get().is_some() {
                 return Err(invalid());
             }
-            pages.push((page, DigestPage::allocate()?));
+            pages.push((first_page + offset, DigestPage::allocate()?));
         }
         let view_memory = VerificationMemory::reserve(size_of::<VerifiedPrefix>() + ARC_HEADER)?;
         let mut view = Arc::new(VerifiedPrefix {

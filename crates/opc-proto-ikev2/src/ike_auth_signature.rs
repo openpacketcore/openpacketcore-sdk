@@ -1257,7 +1257,11 @@ fn require_verification_hash_authority(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::items_after_test_module
+)]
 mod rfc4754_encoding_tests {
     use super::*;
 

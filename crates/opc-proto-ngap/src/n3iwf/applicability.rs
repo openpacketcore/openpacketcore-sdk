@@ -1,6 +1,6 @@
 //! N3IWF receive routing and local wire-codec gates (TS 29.413 5.1–5.4).
 //!
-//! Call [`inspect`](crate::n3iwf::applicability::inspect) before generic decoding.
+//! Call [`inspect`] before generic decoding.
 //! Its result classifies a completely
 //! framed envelope, not its fields. A qualified route still requires generic
 //! decoding and the corresponding typed admission with the same context.
@@ -8,7 +8,7 @@
 //! they never become the unsupported-procedure fallback. Local triggers for
 //! those messages remain disabled in this SDK boundary.
 //!
-//! [`UnsupportedProcedure`](crate::n3iwf::applicability::UnsupportedProcedure) exposes the envelope's procedure code, triggering
+//! [`UnsupportedProcedure`] exposes the envelope's procedure code, triggering
 //! message and criticality as value-free metadata, including for silently
 //! ignored procedures whose [`diagnostics`](crate::n3iwf::applicability::UnsupportedProcedure::diagnostics)
 //! are absent.

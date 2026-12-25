@@ -16,6 +16,7 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static OBSERVERS: Mutex<Vec<Weak<Observation>>> = Mutex::new(Vec::new());
 thread_local! {
     static NATIVE: RefCell<Vec<Arc<Observation>>> = const { RefCell::new(Vec::new()) };
+    static SQLITE: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -153,10 +154,27 @@ pub(crate) fn native_hydration() {
 }
 
 pub(crate) struct SqliteTurn<'a> {
-    connection: &'a Connection,
+    _connection: std::marker::PhantomData<&'a Connection>,
+    previous: Option<Arc<AtomicU64>>,
     probe: bool,
     observations: Vec<Arc<Observation>>,
     steps: Arc<AtomicU64>,
+}
+
+pub(crate) fn install_sqlite_observer(connection: &mut Connection) {
+    connection
+        .progress_handler(
+            1,
+            Some(|| {
+                SQLITE.with(|current| {
+                    if let Some(steps) = current.borrow().as_ref() {
+                        steps.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                false
+            }),
+        )
+        .expect("owned maintenance connection accepts work observation");
 }
 
 pub(crate) fn sqlite_turn(
@@ -174,7 +192,7 @@ pub(crate) fn sqlite_probe(
 }
 
 fn sqlite_scope(
-    connection: &Connection,
+    _connection: &Connection,
     identity: SessionConsensusIdentity,
     probe: bool,
 ) -> Option<SqliteTurn<'_>> {
@@ -183,20 +201,10 @@ fn sqlite_scope(
         return None;
     }
     let steps = Arc::new(AtomicU64::new(0));
-    let recorded = Arc::clone(&steps);
-    // The exact consensus eligibility-read and committed-apply paths own this
-    // connection lock and install no operation/read/prune progress callback.
-    connection
-        .progress_handler(
-            1,
-            Some(move || {
-                recorded.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .expect("owned maintenance connection accepts work observation");
+    let previous = SQLITE.with(|current| current.replace(Some(Arc::clone(&steps))));
     Some(SqliteTurn {
-        connection,
+        _connection: std::marker::PhantomData,
+        previous,
         observations,
         steps,
         probe,
@@ -205,9 +213,7 @@ fn sqlite_scope(
 
 impl Drop for SqliteTurn<'_> {
     fn drop(&mut self) {
-        self.connection
-            .progress_handler(0, None::<fn() -> bool>)
-            .expect("remove maintenance work observation");
+        SQLITE.with(|current| current.replace(self.previous.take()));
         let steps = self.steps.load(Ordering::Relaxed);
         for observation in &self.observations {
             observation
@@ -238,7 +244,8 @@ fn synchronous_work_observers_do_not_mix_same_identity_across_test_threads() {
             native_index_entry();
             native_hydration();
         }
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        install_sqlite_observer(&mut conn);
         {
             let _probe = sqlite_probe(&conn, identity).unwrap();
             assert_eq!(

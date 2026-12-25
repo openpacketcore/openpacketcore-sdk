@@ -19,7 +19,7 @@ fn retained_heap_outage_is_unavailable_without_changing_bytes() {
             &Arc::new(work()),
         )
         .unwrap();
-        let conn = backend.conn().try_lock_owned().unwrap();
+        let mut conn = backend.conn().try_lock_owned().unwrap();
         let record: Vec<u8> = conn
             .query_row(
                 "SELECT record FROM consensus_retained_binding WHERE singleton=1",
@@ -28,7 +28,14 @@ fn retained_heap_outage_is_unavailable_without_changing_bytes() {
             )
             .unwrap();
         let record = record.try_into().unwrap();
-        validate_connection(&conn, &options(&path), &record, &key(), &Arc::new(work())).unwrap();
+        validate_connection(
+            &mut conn,
+            &options(&path),
+            &record,
+            &key(),
+            &Arc::new(work()),
+        )
+        .unwrap();
         let before = std::fs::read(&path).unwrap();
         let wal = path.with_extension("sqlite-wal");
         let wal_before = std::fs::read(&wal).unwrap_or_default();
@@ -45,7 +52,7 @@ fn retained_heap_outage_is_unavailable_without_changing_bytes() {
             Some(rusqlite::ErrorCode::OutOfMemory)
         );
         let failure =
-            validate_connection(&conn, &options(&path), &record, &key(), &Arc::new(work()))
+            validate_connection_state(&conn, &options(&path), &record, &key(), &Arc::new(work()))
                 .unwrap_err();
         let schema_failure = crate::consensus::validate_retained_schema(
             &conn,
@@ -110,7 +117,7 @@ fn retained_missing_binding_schema_is_rejected() {
         &Arc::new(work()),
     )
     .unwrap();
-    let conn = backend.conn().try_lock_owned().unwrap();
+    let mut conn = backend.conn().try_lock_owned().unwrap();
     let record: Vec<u8> = conn
         .query_row(
             "SELECT record FROM consensus_retained_binding WHERE singleton=1",
@@ -125,8 +132,14 @@ fn retained_missing_binding_schema_is_rejected() {
     let wal = path.with_extension("sqlite-wal");
     let wal_before = std::fs::read(&wal).unwrap_or_default();
     assert_eq!(
-        validate_connection(&conn, &options(&path), &record, &key(), &Arc::new(work()))
-            .unwrap_err(),
+        validate_connection(
+            &mut conn,
+            &options(&path),
+            &record,
+            &key(),
+            &Arc::new(work())
+        )
+        .unwrap_err(),
         RetainedConfigError::Rejected,
     );
     assert_eq!(before, std::fs::read(&path).unwrap());

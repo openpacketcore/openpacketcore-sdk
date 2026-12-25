@@ -2721,7 +2721,8 @@ mod tests {
         let authority_dispatch_gate = lease.dispatch_authority();
         let mut session = session_with_authority_dispatch_gate(&original, authority_dispatch_gate);
         let port = PendingPort(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)));
-        let mut handoff = Box::pin(session.dispatch_challenge(&port, GtpAddressFamily::Ipv4, 1));
+        let mut handoff =
+            std::pin::pin!(session.dispatch_challenge(&port, GtpAddressFamily::Ipv4, 1));
         let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(
             Future::poll(handoff.as_mut(), &mut context),
@@ -2883,7 +2884,8 @@ mod tests {
         drop(lease);
 
         let port = PendingPort(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)));
-        let mut handoff = Box::pin(session.dispatch_challenge(&port, GtpAddressFamily::Ipv4, 1));
+        let mut handoff =
+            std::pin::pin!(session.dispatch_challenge(&port, GtpAddressFamily::Ipv4, 1));
         let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(
             Future::poll(handoff.as_mut(), &mut context),

@@ -174,6 +174,7 @@ impl rustls::client::ResolvesClientCert for ReloadingClientCertResolver {
         let certs = state.svid.cert_chain;
         let key = state.svid.private_key.clone_key();
 
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let signing_key = provider.key_provider.load_private_key(key).ok()?;
         Some(Arc::new(rustls::sign::CertifiedKey::new(
@@ -213,6 +214,7 @@ impl rustls::server::ResolvesServerCert for ReloadingServerCertResolver {
         let certs = state.svid.cert_chain;
         let key = state.svid.private_key.clone_key();
 
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let signing_key = provider.key_provider.load_private_key(key).ok()?;
         Some(Arc::new(rustls::sign::CertifiedKey::new(
@@ -274,6 +276,7 @@ impl rustls::client::danger::ServerCertVerifier for SpiffeServerCertVerifier {
         let root_store = root_store_from_bundle(bundle)?;
 
         let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         rustls::client::verify_server_cert_signed_by_trust_anchor(
             &cert,
@@ -292,6 +295,7 @@ impl rustls::client::danger::ServerCertVerifier for SpiffeServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         rustls::crypto::verify_tls12_signature(
             message,
@@ -307,6 +311,7 @@ impl rustls::client::danger::ServerCertVerifier for SpiffeServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         rustls::crypto::verify_tls13_signature(
             message,
@@ -317,6 +322,7 @@ impl rustls::client::danger::ServerCertVerifier for SpiffeServerCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         provider
             .signature_verification_algorithms
@@ -377,6 +383,7 @@ impl rustls::server::danger::ClientCertVerifier for SpiffeClientCertVerifier {
 
         let root_store = root_store_from_bundle(bundle)?;
 
+        #[allow(deprecated)]
         let default_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
             .build()
             .map_err(|_| {
@@ -394,6 +401,7 @@ impl rustls::server::danger::ClientCertVerifier for SpiffeClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let schemes = provider.signature_verification_algorithms;
         rustls::crypto::verify_tls12_signature(message, cert, dss, &schemes)
@@ -405,12 +413,14 @@ impl rustls::server::danger::ClientCertVerifier for SpiffeClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let schemes = provider.signature_verification_algorithms;
         rustls::crypto::verify_tls13_signature(message, cert, dss, &schemes)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         provider
             .signature_verification_algorithms
@@ -1010,6 +1020,7 @@ impl TlsConfigBuilder {
 
         static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
         INIT_CRYPTO.call_once(|| {
+            #[allow(deprecated)]
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .ok();
@@ -1078,6 +1089,7 @@ impl TlsConfigBuilder {
 
         static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
         INIT_CRYPTO.call_once(|| {
+            #[allow(deprecated)]
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .ok();
@@ -1313,6 +1325,7 @@ mod policy_tests {
 
     #[test]
     fn cipher_provider_filter_is_exact_and_fails_closed() {
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let filtered = filtered_crypto_provider(
             &provider,

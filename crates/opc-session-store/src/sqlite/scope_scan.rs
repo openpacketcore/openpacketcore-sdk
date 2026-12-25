@@ -188,8 +188,21 @@ fn measure_wal(connection: &Connection, source: &PinnedSqliteFile) -> io::Result
 }
 
 pub(crate) struct SqliteScopeScan {
-    reader: consensus::SnapshotReadConnection,
+    reader: std::sync::Mutex<consensus::SnapshotReadConnection>,
     applied: Option<LogId<SessionConsensusNodeId>>,
+}
+
+fn reader_wal_bytes(reader: &consensus::SnapshotReadConnection) -> io::Result<u64> {
+    if reader.connection.is_autocommit() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "scope scan read transaction ended",
+        ));
+    }
+    consensus::verify_snapshot_read_connection(reader)?;
+    // This is a descriptor measurement, with no active-reader ceiling.
+    // The registry uses the high-water mark only for new admissions.
+    consensus::verify_snapshot_reader_wal(reader)
 }
 
 impl SqliteScopeScan {
@@ -214,7 +227,10 @@ impl SqliteScopeScan {
                 "scope scan indexes are unavailable",
             ));
         }
-        let scan = Self { reader, applied };
+        let scan = Self {
+            reader: std::sync::Mutex::new(reader),
+            applied,
+        };
         check()?;
         scan.wal_bytes()?;
         Ok(scan)
@@ -225,16 +241,11 @@ impl SqliteScopeScan {
     }
 
     pub(crate) fn wal_bytes(&self) -> io::Result<u64> {
-        if self.reader.connection.is_autocommit() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "scope scan read transaction ended",
-            ));
-        }
-        consensus::verify_snapshot_read_connection(&self.reader)?;
-        // This is a descriptor measurement, with no active-reader ceiling.
-        // The registry uses the high-water mark only for new admissions.
-        consensus::verify_snapshot_reader_wal(&self.reader)
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reader_wal_bytes(&reader)
     }
 
     pub(crate) fn read<T, I: Fn() -> bool + Clone + Send + 'static>(
@@ -242,6 +253,22 @@ impl SqliteScopeScan {
         interrupted: I,
         read: impl FnOnce(&Connection, &dyn Fn() -> io::Result<()>) -> io::Result<T>,
     ) -> io::Result<T> {
+        let mut reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if interrupted() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "scope scan page work interrupted",
+            ));
+        }
+        reader_wal_bytes(&reader)?;
+        reader
+            .connection
+            .progress_handler(4096, Some(interrupted.clone()))
+            .map_err(consensus::db_error)?;
+        let progress = Progress(&mut reader);
         let check = || {
             if interrupted() {
                 return Err(io::Error::new(
@@ -249,15 +276,9 @@ impl SqliteScopeScan {
                     "scope scan page work interrupted",
                 ));
             }
-            self.wal_bytes().map(|_| ())
+            reader_wal_bytes(progress.0).map(|_| ())
         };
-        check()?;
-        self.reader
-            .connection
-            .progress_handler(4096, Some(interrupted.clone()))
-            .map_err(consensus::db_error)?;
-        let _progress = Progress(&self.reader.connection);
-        let result = read(&self.reader.connection, &check);
+        let result = read(&progress.0.connection, &check);
         // Cancellation, budget and source-identity checks also guard the
         // finished result, including a VM interruption reported as SQL error.
         check()?;
@@ -277,16 +298,17 @@ impl SqliteScopeScan {
         work_exhausted: W,
         read: impl FnOnce(&Connection, &dyn Fn() -> io::Result<()>, &dyn Fn() -> bool) -> io::Result<T>,
     ) -> io::Result<T> {
-        let check = || {
-            if cancelled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "scope scan page cancelled",
-                ));
-            }
-            self.wal_bytes().map(|_| ())
-        };
-        check()?;
+        let mut reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "scope scan page cancelled",
+            ));
+        }
+        reader_wal_bytes(&reader)?;
         use std::sync::atomic::{AtomicUsize, Ordering};
         const VM_INTERVAL: usize = 4096;
         // Round down, so the callback quantum never exceeds the hard ceiling.
@@ -295,7 +317,7 @@ impl SqliteScopeScan {
         let vm_ticks = Arc::clone(&ticks);
         let vm_cancelled = cancelled.clone();
         let vm_work_exhausted = work_exhausted.clone();
-        self.reader
+        reader
             .connection
             .progress_handler(
                 VM_INTERVAL as i32,
@@ -320,9 +342,18 @@ impl SqliteScopeScan {
                 }),
             )
             .map_err(consensus::db_error)?;
-        let _progress = Progress(&self.reader.connection);
+        let progress = Progress(&mut reader);
+        let check = || {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "scope scan page cancelled",
+                ));
+            }
+            reader_wal_bytes(progress.0).map(|_| ())
+        };
         let bounded_work = || work_exhausted() || ticks.load(Ordering::Relaxed) >= MAX_TICKS;
-        let result = read(&self.reader.connection, &check, &bounded_work);
+        let result = read(&progress.0.connection, &check, &bounded_work);
         // The engine may have caught a VM budget error and retained its fully
         // inspected prefix. Only cancellation or lost descriptor ownership
         // suppresses that prefix at this boundary.
@@ -331,14 +362,14 @@ impl SqliteScopeScan {
     }
 }
 
-struct Progress<'a>(&'a Connection);
+struct Progress<'a>(&'a mut consensus::SnapshotReadConnection);
 
 impl Drop for Progress<'_> {
     fn drop(&mut self) {
         // Hook installation proved this is an owning connection. Removal's
         // only possible error rejects a borrowed raw handle; that ownership
         // cannot change through this shared borrow. Also clear during unwind.
-        let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+        let _ = self.0.connection.progress_handler(0, None::<fn() -> bool>);
     }
 }
 
@@ -346,6 +377,10 @@ impl Drop for SqliteScopeScan {
     fn drop(&mut self) {
         // Unconditionally release, even after replacement, unlink or a work
         // failure. Connection destruction then closes every owned descriptor.
-        let _ = consensus::release_snapshot_read_sync(&self.reader);
+        let reader = self
+            .reader
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = consensus::release_snapshot_read_sync(reader);
     }
 }

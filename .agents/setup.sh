@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-REQUIRED_GO="1.26.10"
+REQUIRED_GO="1.26.12"
 GOLANGCI_VERSION="2.12.2"
 KUBECTL_VERSION="v1.38.0"
 HELM_VERSION="v4.3.3"

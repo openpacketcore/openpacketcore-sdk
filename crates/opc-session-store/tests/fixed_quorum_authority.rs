@@ -53,7 +53,13 @@ fn fixed_verity_available_for_test() -> bool {
 
     let directory = fs_verity_snapshot_tempdir("fixed-quorum-verity-probe-");
     let path = directory.path().join("probe");
-    let file = std::fs::File::create(&path).expect("create fs-verity capability probe");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .expect("create fs-verity capability probe");
     let result = opc_fs_verity_sys::measure(file.as_fd());
     drop(file);
     match result {

@@ -419,9 +419,9 @@ fn finish_open(
     work.stage("before_original_open");
     admission.read_back()?;
     work.mutation()?;
-    let conn = open_sqlite(&options.path)?;
+    let mut conn = open_sqlite(&options.path)?;
     crate::schema::apply_pragma_profile(&conn).map_err(|_| RetainedConfigError::Unavailable)?;
-    validate_connection(&conn, &options, &record, &audit_key, work)?;
+    validate_connection(&mut conn, &options, &record, &audit_key, work)?;
     admission.read_back()?;
     let connection_guard = Arc::clone(&admission);
     conn.authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
@@ -599,8 +599,8 @@ fn validate_copy(
         }
     }
     admission.read_back()?;
-    let conn = open_sqlite(&staged_path)?;
-    validate_connection(&conn, options, record, key, work)?;
+    let mut conn = open_sqlite(&staged_path)?;
+    validate_connection(&mut conn, options, record, key, work)?;
     admission.read_back()
 }
 
@@ -638,7 +638,7 @@ fn retained_persist_error(error: crate::PersistError) -> RetainedConfigError {
 
 #[cfg(target_os = "linux")]
 fn validate_connection(
-    conn: &Connection,
+    conn: &mut Connection,
     options: &RetainedConfigOptions,
     record: &[u8; RECORD_BYTES],
     key: &AuditKey,
@@ -647,6 +647,20 @@ fn validate_connection(
     let progress = Arc::clone(work);
     conn.progress_handler(1000, Some(move || progress.check().is_err()))
         .map_err(|_| RetainedConfigError::Unavailable)?;
+    validate_connection_state(conn, options, record, key, work)?;
+    conn.progress_handler(0, None::<fn() -> bool>)
+        .map_err(|_| RetainedConfigError::Unavailable)?;
+    work.check()
+}
+
+#[cfg(target_os = "linux")]
+fn validate_connection_state(
+    conn: &Connection,
+    options: &RetainedConfigOptions,
+    record: &[u8; RECORD_BYTES],
+    key: &AuditKey,
+    work: &Arc<AdmissionWork>,
+) -> Result<(), RetainedConfigError> {
     let integrity: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(retained_read_error)?;
@@ -697,27 +711,19 @@ fn validate_connection(
     if record_identity(stored)? != record_identity(record)? || stored != record {
         return Err(RetainedConfigError::Rejected);
     }
-    crate::consensus::validate_retained_schema(
-        conn,
-        options.binding.topology(),
-        key,
-        work.deadline,
-    )
-    .map_err(|error| match error {
-        crate::consensus::ConfigConsensusStorageError::BackendUnavailable => {
-            RetainedConfigError::Unavailable
-        }
-        crate::consensus::ConfigConsensusStorageError::CorruptState
-        | crate::consensus::ConfigConsensusStorageError::SchemaVersionMismatch
-        | crate::consensus::ConfigConsensusStorageError::IdentityMismatch
-        | crate::consensus::ConfigConsensusStorageError::InvalidIdentity
-        | crate::consensus::ConfigConsensusStorageError::RecoveryRequired => {
-            RetainedConfigError::Rejected
-        }
-    })?;
-    conn.progress_handler(0, None::<fn() -> bool>)
-        .map_err(|_| RetainedConfigError::Unavailable)?;
-    work.check()
+    crate::consensus::validate_retained_schema(conn, options.binding.topology(), key, work.deadline)
+        .map_err(|error| match error {
+            crate::consensus::ConfigConsensusStorageError::BackendUnavailable => {
+                RetainedConfigError::Unavailable
+            }
+            crate::consensus::ConfigConsensusStorageError::CorruptState
+            | crate::consensus::ConfigConsensusStorageError::SchemaVersionMismatch
+            | crate::consensus::ConfigConsensusStorageError::IdentityMismatch
+            | crate::consensus::ConfigConsensusStorageError::InvalidIdentity
+            | crate::consensus::ConfigConsensusStorageError::RecoveryRequired => {
+                RetainedConfigError::Rejected
+            }
+        })
 }
 
 #[cfg(all(test, unix))]

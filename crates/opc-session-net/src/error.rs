@@ -317,11 +317,13 @@ mod tests {
         server_roots
             .add(server_ca.der().clone())
             .expect("add server CA");
+        #[allow(deprecated)]
         let client_verifier = tokio_rustls::rustls::server::WebPkiClientVerifier::builder(
             Arc::new(server_roots.clone()),
         )
         .build()
         .expect("client verifier");
+        #[allow(deprecated)]
         let server_config = ServerConfig::builder()
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(
@@ -329,6 +331,7 @@ mod tests {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
             )
             .expect("server config");
+        #[allow(deprecated)]
         let client_config = ClientConfig::builder()
             .with_root_certificates(server_roots)
             .with_client_auth_cert(
@@ -420,10 +423,12 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(ca.der().clone()).expect("add test CA");
+        #[allow(deprecated)]
         let client_verifier =
             tokio_rustls::rustls::server::WebPkiClientVerifier::builder(Arc::new(roots.clone()))
                 .build()
                 .expect("client verifier");
+        #[allow(deprecated)]
         let server_config = ServerConfig::builder()
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(
@@ -431,6 +436,7 @@ mod tests {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
             )
             .expect("server config");
+        #[allow(deprecated)]
         let client_config = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();

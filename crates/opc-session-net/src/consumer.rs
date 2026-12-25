@@ -5361,10 +5361,7 @@ fn server_connection_current(
         current_material_status,
         rotation_jitter,
     );
-    if lifecycle.retirement(now).is_some() {
-        return false;
-    }
-    true
+    lifecycle.retirement(now).is_none()
 }
 
 fn consumer_fresh_admission_is_current(

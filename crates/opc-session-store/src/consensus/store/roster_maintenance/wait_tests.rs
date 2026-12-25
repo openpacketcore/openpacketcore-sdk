@@ -18,7 +18,7 @@ async fn production_wait_keeps_its_deadline_through_commits_and_heartbeats() {
     let (publications, metrics) = tokio::sync::watch::channel(metrics());
     let leadership = std::sync::Mutex::new(None);
     let started = tokio::time::Instant::now();
-    let mut wait = Box::pin(wait_roster_maintenance(
+    let mut wait = std::pin::pin!(wait_roster_maintenance(
         Duration::from_secs(1),
         stop,
         metrics,
@@ -51,7 +51,7 @@ async fn production_wait_wakes_for_each_leader_or_term_change() {
         let (publications, metrics) = tokio::sync::watch::channel(metrics());
         let leadership = std::sync::Mutex::new(None);
         let started = tokio::time::Instant::now();
-        let mut wait = Box::pin(wait_roster_maintenance(
+        let mut wait = std::pin::pin!(wait_roster_maintenance(
             Duration::from_secs(1),
             stop,
             metrics,
@@ -82,7 +82,7 @@ async fn production_wait_honors_zero_delay_and_stop_without_advancing_time() {
         wait_roster_maintenance(Duration::ZERO, stop.clone(), metrics.clone(), &leadership,).await
     );
     assert_eq!(started.elapsed(), Duration::ZERO);
-    let mut wait = Box::pin(wait_roster_maintenance(
+    let mut wait = std::pin::pin!(wait_roster_maintenance(
         Duration::from_secs(1),
         stop.clone(),
         metrics.clone(),

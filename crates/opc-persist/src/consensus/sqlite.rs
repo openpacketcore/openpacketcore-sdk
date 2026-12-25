@@ -309,7 +309,7 @@ impl SqliteWorkCancellation {
     #[cfg(test)]
     pub(crate) fn before_commit_for_test(
         self: &Arc<Self>,
-        conn: &Connection,
+        conn: &mut Connection,
         hook: Box<dyn FnOnce() + Send>,
     ) -> io::Result<()> {
         let cancellation = Arc::clone(self);
@@ -517,7 +517,7 @@ impl ConfigConsensusCore {
             .map_err(|_| ConfigConsensusStorageError::BackendUnavailable)?
             .map_err(|_| ConfigConsensusStorageError::BackendUnavailable)?;
         let conn = backend.conn();
-        let worker_conn = tokio::time::timeout_at(deadline, conn.clone().lock_owned())
+        let mut worker_conn = tokio::time::timeout_at(deadline, conn.clone().lock_owned())
             .await
             .map_err(|_| ConfigConsensusStorageError::BackendUnavailable)?;
         let worker_members = expected_members.clone();
@@ -638,7 +638,7 @@ impl ConfigConsensusCore {
     pub(crate) async fn run_sqlite_cancellable<T, F>(&self, operation: F) -> io::Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+        F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
     {
         self.run_sqlite_with_timeout(Duration::from_secs(30), operation)
             .await
@@ -651,7 +651,7 @@ impl ConfigConsensusCore {
     ) -> io::Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+        F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
     {
         run_sqlite_worker_until(
             self.sqlite_worker_gate.clone(),
@@ -673,7 +673,7 @@ impl ConfigConsensusCore {
     ) -> io::Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+        F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
     {
         let admission_deadline = tokio::time::Instant::now()
             .checked_add(super::storage::SNAPSHOT_OPERATION_TIMEOUT)
@@ -716,7 +716,7 @@ impl ConfigConsensusCore {
     ) -> io::Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+        F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
     {
         self.run_sqlite_with_timeout(timeout, operation).await
     }
@@ -724,7 +724,7 @@ impl ConfigConsensusCore {
     async fn run_sqlite_with_timeout<T, F>(&self, timeout: Duration, operation: F) -> io::Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+        F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
     {
         if timeout.is_zero() {
             return Err(invalid_data(
@@ -752,7 +752,7 @@ pub(crate) async fn run_backend_sqlite_with_timeout<T, F>(
 ) -> io::Result<T>
 where
     T: Send + 'static,
-    F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+    F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
 {
     if timeout.is_zero() {
         return Err(invalid_data(
@@ -781,7 +781,7 @@ async fn run_sqlite_worker_until<T, F>(
 ) -> io::Result<T>
 where
     T: Send + 'static,
-    F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+    F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
 {
     let lease = acquire_sqlite_worker(worker_gate, conn, storage_owner, deadline).await?;
     run_sqlite_worker_owned(lease, deadline, operation).await
@@ -837,7 +837,7 @@ async fn run_sqlite_worker_owned<T, F>(
 ) -> io::Result<T>
 where
     T: Send + 'static,
-    F: FnOnce(&Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
+    F: FnOnce(&mut Connection, &Arc<SqliteWorkCancellation>) -> io::Result<T> + Send + 'static,
 {
     let worker_deadline = SqliteWorkDeadline::tokio(deadline);
     let cancellation = Arc::new(SqliteWorkCancellation::with_deadline(worker_deadline));
@@ -846,8 +846,8 @@ where
     let mut worker = tokio::task::spawn_blocking(move || {
         // Retain connection and shutdown ownership through cancellation,
         // early errors, and unwinding, until the physical worker finishes.
-        let lease = lease;
-        let worker_conn = &lease.connection;
+        let mut lease = lease;
+        let worker_conn = &mut lease.connection;
         let commit_cancellation = worker_cancellation.clone();
         worker_conn
             .commit_hook(Some(move || {
@@ -1176,7 +1176,7 @@ fn validate_legacy_recovery_snapshot(
     audit_key: &AuditKey,
     cancellation: &Arc<SqliteWorkCancellation>,
 ) -> Result<(), ConfigConsensusStorageError> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &recovery.path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -3943,7 +3943,7 @@ pub(crate) fn validate_snapshot_database_sync(
     cancellation: &Arc<SqliteWorkCancellation>,
 ) -> io::Result<Connection> {
     cancellation.check_io()?;
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -5701,7 +5701,7 @@ mod tests {
         use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-        fn deny_insert(conn: &Connection, table: &'static str, reached: Arc<AtomicBool>) {
+        fn deny_insert(conn: &mut Connection, table: &'static str, reached: Arc<AtomicBool>) {
             conn.authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(context.action, AuthAction::Insert { table_name } if table_name == table)
                 {
@@ -5715,7 +5715,7 @@ mod tests {
 
         let backend = initialized_backend().await;
         let shared_conn = backend.conn();
-        let conn = shared_conn.lock().await;
+        let mut conn = shared_conn.lock().await;
         let membership = membership_entry();
         append_logs_sync(
             &conn,
@@ -5798,7 +5798,11 @@ mod tests {
         ))
         .expect("SQLite test hook registration");
         let fault_reached = Arc::new(AtomicBool::new(false));
-        deny_insert(&conn, "config_lifecycle_audit", Arc::clone(&fault_reached));
+        deny_insert(
+            &mut conn,
+            "config_lifecycle_audit",
+            Arc::clone(&fault_reached),
+        );
         let error = apply_entries_sync(
             &conn,
             backend.audit_key(),
@@ -5859,7 +5863,7 @@ mod tests {
 
         writes.store(0, Ordering::SeqCst);
         fault_reached.store(false, Ordering::SeqCst);
-        deny_insert(&conn, "config_raft_applied", Arc::clone(&fault_reached));
+        deny_insert(&mut conn, "config_raft_applied", Arc::clone(&fault_reached));
         apply_entries_sync(
             &conn,
             backend.audit_key(),

@@ -677,6 +677,7 @@ fn build_client_config(
 ) -> Result<ClientConfig, NetconfSmokeError> {
     static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
     INIT_CRYPTO.call_once(|| {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();
@@ -706,6 +707,7 @@ fn build_client_config(
             .map_err(|_| NetconfSmokeError::TlsConfig)?;
     }
 
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&TLS_PROTOCOL_VERSIONS)

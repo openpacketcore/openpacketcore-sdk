@@ -108,7 +108,7 @@ pub(crate) struct SnapshotTestHooks {
 impl SnapshotTestHooks {
     fn before_commit(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &mut rusqlite::Connection,
         cancellation: &Arc<sqlite::SqliteWorkCancellation>,
     ) -> io::Result<()> {
         if let Some(hook) = self

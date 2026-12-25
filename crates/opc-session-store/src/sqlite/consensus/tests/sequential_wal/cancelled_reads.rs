@@ -136,7 +136,7 @@ fn sqlite_clock_advance_fences_retained_read_without_sql_progress() {
         let conn = Arc::clone(&fixture.backend.conn);
         let wal = Arc::clone(&fixture.wal);
         let operation = tokio::task::spawn_blocking(move || {
-            let conn = conn.blocking_lock();
+            let mut conn = conn.blocking_lock();
             // Only the retained-read guard can enforce this deadline, including
             // during the SQL validation after the read body returns.
             conn.progress_handler(0, None::<fn() -> bool>)

@@ -919,6 +919,7 @@ mod tests {
         let generated = rcgen::generate_simple_self_signed(vec!["kms.example".into()]).unwrap();
         let certificate = generated.cert.der().clone();
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+        #[allow(deprecated)]
         let crypto = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let server = rustls::ServerConfig::builder_with_provider(crypto.clone())
             .with_safe_default_protocol_versions()
@@ -1030,6 +1031,7 @@ mod tests {
         let generated = rcgen::generate_simple_self_signed(vec!["kms.example".into()]).unwrap();
         let certificate = generated.cert.der().clone();
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+        #[allow(deprecated)]
         let crypto = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
@@ -1769,9 +1771,10 @@ mod tests {
 
     fn kms_test_tls_connector() -> tokio_rustls::TlsConnector {
         use tokio_rustls::rustls;
-        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new({
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+        }))
         .with_safe_default_protocol_versions()
         .expect("supported TLS versions")
         .with_root_certificates(rustls::RootCertStore::empty())

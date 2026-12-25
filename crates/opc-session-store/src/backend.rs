@@ -187,10 +187,19 @@ impl TryFrom<String> for ReplicationTxId {
     }
 }
 
+#[allow(clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for ReplicationTxId {
     type Error = ReplicationTxIdError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl std::str::FromStr for ReplicationTxId {
+    type Err = ReplicationTxIdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }

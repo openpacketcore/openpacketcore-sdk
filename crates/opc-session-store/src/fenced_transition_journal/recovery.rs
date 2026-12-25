@@ -426,7 +426,7 @@ impl FencedTransitionV2RecoveryJournal {
         let mut conn = Connection::open_with_flags(&path.sqlite_path, flags)
             .map_err(|_| recovery_unavailable())?;
         configure_recovery_sqlite_limits(&conn)?;
-        let mut progress_budget = install_journal_progress_handler(&conn);
+        let mut progress_budget = install_journal_progress_handler(&mut conn);
         #[cfg(test)]
         if owned && mode == JournalOpenMode::CreateNew {
             creation_crash_point("opened");
@@ -459,7 +459,7 @@ impl FencedTransitionV2RecoveryJournal {
             conn = Connection::open_with_flags(&path.sqlite_path, flags)
                 .map_err(|_| recovery_unavailable())?;
             configure_recovery_sqlite_limits(&conn)?;
-            progress_budget = install_journal_progress_handler(&conn);
+            progress_budget = install_journal_progress_handler(&mut conn);
             initialize_recovery_connection(
                 &mut conn,
                 &key,

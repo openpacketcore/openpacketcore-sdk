@@ -611,7 +611,7 @@ fn native_ordinary_pruning_savepoint_and_same_apply_index_match_sql() {
 #[test]
 fn native_snapshot_generic_projection_reuses_preparation_and_reads_current_rows() {
     let backend = SqliteSessionBackend::in_memory().unwrap();
-    let conn = backend.conn.blocking_lock();
+    let mut conn = backend.conn.blocking_lock();
     initialize_schema(&conn, identity(), &expected_members()).unwrap();
     let mut expected = Vec::new();
     for index in 1_u8..=64 {

@@ -905,7 +905,7 @@ async fn wal_probe_failure_cannot_reuse_an_old_low_measurement() {
     let (_owner, scheduler, registry) = fixture(2, 100);
     registry.observe_wal(Some(64));
     registry.set_wal_probe(Arc::new(|| Box::pin(std::future::ready(None))));
-    let mut waiting = Box::pin(registry.admit(
+    let mut waiting = std::pin::pin!(registry.admit(
         key(1),
         CaptureCost::Sqlite,
         None,
@@ -957,7 +957,7 @@ async fn wal_probe_rechecks_live_pressure_before_each_admission() {
     }));
     let first = open(&registry, &scheduler, 1, CaptureCost::Sqlite).await;
     bytes.store(256, Ordering::Release);
-    let mut second = Box::pin(registry.admit(
+    let mut second = std::pin::pin!(registry.admit(
         key(2),
         CaptureCost::Sqlite,
         None,

@@ -463,7 +463,7 @@ mod authority_backoff_tests {
         let backoff = AuthorityBackoff::new().expect("startup timer");
         let origin = std::time::Instant::now();
         let now = std::cell::Cell::new(origin);
-        let mut early = Box::pin(backoff.wait_with_clock(|| now.get()));
+        let mut early = std::pin::pin!(backoff.wait_with_clock(|| now.get()));
         assert!(futures_util::poll!(early.as_mut()).is_pending());
         // Control tick delivery separately from the minimum-delay clock. Host
         // scheduling can delay a pulse, but cannot satisfy a waiter's minimum.
@@ -474,7 +474,7 @@ mod authority_backoff_tests {
         let joined = origin + Duration::from_micros(900);
         now.set(joined);
         let late_clock_reads = std::cell::Cell::new(0);
-        let mut late = Box::pin(backoff.wait_with_clock(|| {
+        let mut late = std::pin::pin!(backoff.wait_with_clock(|| {
             late_clock_reads.set(late_clock_reads.get() + 1);
             now.get()
         }));

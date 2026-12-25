@@ -22,7 +22,7 @@ async fn conflicts_cover_group_parent_paa_and_teid_without_blocking_disjoint_gro
     let changed_group = group(1, 1, 0x3001, None);
     for candidate in [child, overlap, changed_group] {
         let candidates = [candidate];
-        let mut reservation = Box::pin(pool.reserve_groups(&candidates));
+        let mut reservation = std::pin::pin!(pool.reserve_groups(&candidates));
         assert!(pending_once(reservation.as_mut()).await);
     }
     let other_groups = [group(2, 1, 0x4001, None)];

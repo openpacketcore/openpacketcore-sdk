@@ -271,6 +271,9 @@ fn assert_work_is_independent_of_history(native: bool) {
             u64::from(rows)
         );
         let observation = WorkObservation::new(signed.identity);
+        crate::sqlite::consensus::roster_work_observer::install_sqlite_observer(
+            &mut backend.backend.conn.blocking_lock(),
+        );
         let mut turns = Vec::new();
         for turn in 1_u16..=10 {
             let now = signed

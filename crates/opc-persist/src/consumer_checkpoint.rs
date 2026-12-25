@@ -903,7 +903,7 @@ fn prepare_files(
             .map_err(|_| ConsumerCheckpointError::Unavailable)?;
         let destination = staging.path().join("checkpoint.sqlite");
         copy_for_validation(options, &destination, work)?;
-        let conn = open_sqlite(&destination)?;
+        let mut conn = open_sqlite(&destination)?;
         let progress = Arc::clone(work);
         conn.progress_handler(1000, Some(move || progress.check().is_err()))
             .map_err(|_| ConsumerCheckpointError::Unavailable)?;
@@ -934,8 +934,8 @@ fn finish_open(
 ) -> Result<BackendConnection, ConsumerCheckpointError> {
     prepared.admission.read_back()?;
     work.mutation()?;
-    let conn = open_sqlite(&options.path)?;
-    configure_connection(&conn, options, work)?;
+    let mut conn = open_sqlite(&options.path)?;
+    configure_connection(&mut conn, options, work)?;
     if provision {
         let tx = conn
             .unchecked_transaction()
@@ -1032,7 +1032,7 @@ fn checkpoint_read_error(error: rusqlite::Error) -> ConsumerCheckpointError {
 }
 
 fn configure_connection(
-    conn: &Connection,
+    conn: &mut Connection,
     options: &ConsumerCheckpointOptions,
     work: &Arc<Work>,
 ) -> Result<(), ConsumerCheckpointError> {

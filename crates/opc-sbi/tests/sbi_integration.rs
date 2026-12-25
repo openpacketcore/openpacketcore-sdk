@@ -810,6 +810,7 @@ async fn tls_client_requires_negotiated_h2_before_sending_requests() {
         .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let config = Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)
@@ -820,6 +821,7 @@ async fn tls_client_requires_negotiated_h2_before_sending_requests() {
             .into_iter()
             .map(move |alpn| (host, alpn))
     }) {
+        #[allow(deprecated)]
         let mut server_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(

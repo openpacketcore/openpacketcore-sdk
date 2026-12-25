@@ -16,5 +16,8 @@
 # openraft fork's byte-unit dependency and never compiled into a workspace
 # artifact. No patched 0.7.x release exists. Remove once rust_decimal's rkyv
 # integration moves to a patched rkyv or the pinned openraft drops it.
-# Mirror of deny.toml — keep in sync.
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0235"]
+# `chrono` is marked unmaintained upstream with no patched release
+# (RUSTSEC-2026-0543). It is not a direct workspace dependency; it enters
+# transitively via the pinned openraft fork, rasn, and russh-util. Mirror of
+# deny.toml — keep in sync and remove once those dependencies drop it.
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0235", "RUSTSEC-2026-0543"]

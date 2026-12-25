@@ -344,8 +344,7 @@ impl TftFragmentBucket {
     ) -> TftFragmentDisposition {
         let mut matched = TFT_FRAGMENT_WAYS;
         let mut available = TFT_FRAGMENT_WAYS;
-        for index in 0..TFT_FRAGMENT_WAYS {
-            let entry = &self.entries[index];
+        for (index, entry) in self.entries.iter().enumerate() {
             if now_ns >= u64::from_be_bytes(entry.expires_at) {
                 if available == TFT_FRAGMENT_WAYS {
                     available = index;
@@ -389,11 +388,11 @@ impl TftFragmentBucket {
             // remain inaccessible behind range_count, avoiding a large memset.
             let entry = &mut self.entries[available];
             entry.key = key;
-            for index in 0..9 {
-                entry.meta[index] = meta.fragment_identity_word(index).to_le_bytes();
+            for (index, word) in entry.meta.iter_mut().enumerate() {
+                *word = meta.fragment_identity_word(index).to_le_bytes();
             }
-            for index in 0..6 {
-                entry.first_packet[index] = packet.fragment_packet_word(index).to_le_bytes();
+            for (index, word) in entry.first_packet.iter_mut().enumerate() {
+                *word = packet.fragment_packet_word(index).to_le_bytes();
             }
             entry.expires_at = expires_at.to_be_bytes();
             entry.mark = mark.to_be_bytes();
@@ -418,9 +417,8 @@ impl TftFragmentBucket {
             return TftFragmentDisposition::Drop;
         };
         let mut identity_difference = 0;
-        for index in 0..9 {
-            identity_difference |=
-                u64::from_le_bytes(entry.meta[index]) ^ meta.fragment_identity_word(index);
+        for (index, word) in entry.meta.iter().enumerate() {
+            identity_difference |= u64::from_le_bytes(*word) ^ meta.fragment_identity_word(index);
         }
         if entry.poisoned != 0 || identity_difference != 0 {
             entry.poisoned = 1;
@@ -430,9 +428,9 @@ impl TftFragmentBucket {
         if fragment.is_first() {
             if let Some((packet, candidate)) = first {
                 let mut packet_difference = 0;
-                for index in 0..6 {
-                    packet_difference |= u32::from_le_bytes(entry.first_packet[index])
-                        ^ packet.fragment_packet_word(index);
+                for (index, word) in entry.first_packet.iter().enumerate() {
+                    packet_difference |=
+                        u32::from_le_bytes(*word) ^ packet.fragment_packet_word(index);
                 }
                 if candidate == mark
                     && packet_difference == 0

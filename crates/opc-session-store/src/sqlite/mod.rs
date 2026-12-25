@@ -780,7 +780,15 @@ impl Drop for SqliteOperationCancellation {
     }
 }
 
-struct SqliteOperationProgressGuard<'a>(&'a Connection);
+struct SqliteOperationProgressGuard<'a>(&'a mut Connection);
+
+impl std::ops::Deref for SqliteOperationProgressGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
 
 // Worker connections are opened by the backend, never borrowed raw handles.
 // rusqlite's hook ownership check therefore must hold until guard removal.
@@ -936,6 +944,10 @@ impl ConsensusAcceptanceReaderLease {
         self.reader.as_ref()
     }
 
+    fn connection_mut(&mut self) -> Option<&mut Connection> {
+        self.reader.as_mut()
+    }
+
     fn complete(mut self) {
         self.return_or_retire();
     }
@@ -991,7 +1003,7 @@ enum SqliteWorkerFailure {
 }
 
 fn install_sqlite_operation_progress_handler(
-    conn: &Connection,
+    conn: &mut Connection,
     cancellation: Option<Arc<AtomicBool>>,
     deadline: SqliteWorkDeadline,
 ) -> SqliteOperationProgressGuard<'_> {
@@ -1857,15 +1869,15 @@ impl SqliteSessionBackend {
         let queued_job = Arc::new(StdMutex::new(Some((conn, worker_permit, operation))));
         let task_job = Arc::clone(&queued_job);
         let task = tokio::task::spawn_blocking(move || {
-            let (conn, worker_permit, operation) = task_job
+            let (mut conn, worker_permit, operation) = task_job
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()?;
             #[cfg(test)]
             let operation_started = std::time::Instant::now();
             let result = {
-                let _progress = install_sqlite_operation_progress_handler(
-                    &conn,
+                let progress = install_sqlite_operation_progress_handler(
+                    &mut conn,
                     completion
                         .interrupt_on_caller_drop()
                         .then(|| Arc::clone(&task_cancellation)),
@@ -1874,7 +1886,7 @@ impl SqliteSessionBackend {
                 if task_cancellation.load(Ordering::Acquire) {
                     Err(SqliteWorkerFailure::OutcomeUnavailable)
                 } else {
-                    Ok(operation(&conn, &task_deadline))
+                    Ok(operation(&progress, &task_deadline))
                 }
             };
             #[cfg(test)]
@@ -2052,21 +2064,21 @@ impl SqliteSessionBackend {
         ))));
         let task_job = Arc::clone(&queued_job);
         let task = tokio::task::spawn_blocking(move || {
-            let (lease, operation) = task_job
+            let (mut lease, operation) = task_job
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()?;
             let result = {
-                if let Some(conn) = lease.connection() {
-                    let _progress = install_sqlite_operation_progress_handler(
+                if let Some(conn) = lease.connection_mut() {
+                    let progress = install_sqlite_operation_progress_handler(
                         conn,
                         Some(Arc::clone(&task_cancellation)),
                         operation_deadline,
                     );
-                    if task_cancellation.load(Ordering::Acquire) || !conn.is_autocommit() {
+                    if task_cancellation.load(Ordering::Acquire) || !progress.is_autocommit() {
                         Err(SqliteWorkerFailure::OutcomeUnavailable)
                     } else {
-                        Ok(operation(conn))
+                        Ok(operation(&progress))
                     }
                 } else {
                     Err(SqliteWorkerFailure::OutcomeUnavailable)
@@ -3994,7 +4006,7 @@ impl SqliteSessionBackend {
         #[cfg(all(test, target_os = "linux"))]
         let private_test = self.private_wal_test.clone();
         let task = tokio::task::spawn_blocking(move || {
-            let (conn, worker_permit, request) = task_job
+            let (mut conn, worker_permit, request) = task_job
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()?;
@@ -4002,26 +4014,37 @@ impl SqliteSessionBackend {
             if task_cancellation.load(Ordering::Acquire) {
                 return Some(Err(profile.operation_deadline_error()));
             }
+            if let Err(error) = request.validate() {
+                return Some(Err(error));
+            }
+            let progress_guard = ops::install_restore_scan_progress_budget(
+                &mut conn,
+                Arc::clone(&task_cancellation),
+                operation_deadline.clone(),
+            );
             let read = || {
                 let tx = if profile.is_standalone() {
-                    match standalone_transaction(&conn) {
+                    match standalone_transaction(&progress_guard) {
                         Ok(tx) => tx,
                         Err(error) => return Some(Err(error)),
                     }
                 } else {
-                    match conn.unchecked_transaction().map_err(|_| {
+                    match progress_guard.unchecked_transaction().map_err(|_| {
                         StoreError::BackendUnavailable("session store scan failed".into())
                     }) {
                         Ok(tx) => tx,
                         Err(error) => return Some(Err(error)),
                     }
                 };
-                let result = match ops::scan_restore_records_sync(
-                    &tx,
-                    request,
-                    logical_time,
-                    Arc::clone(&task_cancellation),
-                    operation_deadline,
+                let result = match progress_guard.classify_result(
+                    ops::scan_restore_records_with_progress_sync(
+                        &tx,
+                        request,
+                        logical_time,
+                        Arc::clone(&task_cancellation),
+                        operation_deadline,
+                        profile,
+                    ),
                     profile,
                 ) {
                     Ok(result) => result,
@@ -4041,7 +4064,7 @@ impl SqliteSessionBackend {
             if let Some(private_test) = private_test {
                 return match private_test
                     .current()
-                    .and_then(|wal| wal.with_application_read(&conn, read))
+                    .and_then(|wal| wal.with_application_read(&progress_guard, read))
                 {
                     Ok(result) => result,
                     Err(_) => Some(Err(StoreError::BackendUnavailable(
@@ -5535,7 +5558,7 @@ mod operation_lifetime_tests {
             }
             readers
         };
-        let reader = readers.pop().expect("reader to return");
+        let mut reader = readers.pop().expect("reader to return");
         let checkpoint_attempts = Arc::new(AtomicUsize::new(0));
         reader
             .authorizer(Some({
@@ -5629,7 +5652,7 @@ mod operation_lifetime_tests {
             }
             readers
         };
-        for reader in readers {
+        for mut reader in readers {
             reader
                 .authorizer(Some({
                     let checkpoint_attempts = Arc::clone(&checkpoint_attempts);
@@ -5722,7 +5745,7 @@ mod operation_lifetime_tests {
             .consensus_acceptance_reader_pool
             .as_ref()
             .expect("file-backed stores have acceptance readers");
-        let reader = {
+        let mut reader = {
             let mut receiver = pool.receiver.lock().await;
             receiver.recv().await.expect("reader pool lane")
         };
@@ -6290,9 +6313,9 @@ mod restore_cancellation_tests {
     #[tokio::test]
     async fn consensus_restore_deadline_before_query_is_retryable() {
         let backend = SqliteSessionBackend::in_memory().expect("in-memory SQLite");
-        let conn = backend.conn.lock().await;
+        let mut conn = backend.conn.lock().await;
         let result = ops::scan_restore_records_sync(
-            &conn,
+            &mut conn,
             RestoreScanRequest::all(1),
             backend.clock.now_utc(),
             Arc::new(AtomicBool::new(false)),
