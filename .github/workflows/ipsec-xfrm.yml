@@ -88,7 +88,7 @@ jobs:
               output.write('source=' + pins['SOURCE_SHA'] + '\n')
           PY
       - name: Cache the pinned kernel source
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/tfc-cache/linux-n3-mobike.tar.gz
           key: qualification-image-${{ steps.image-pins.outputs.source }}
@@ -186,13 +186,13 @@ jobs:
           PY
 
       - name: Cache the pinned kernel source
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/n3-mobike-kernel/linux-n3-mobike.tar.gz
           key: qualification-image-${{ steps.image-pins.outputs.source }}
 
       - name: Cache the pinned guest image
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/n3-mobike-kernel/ubuntu-24.04.img
           key: qualification-image-${{ steps.image-pins.outputs.image }}
