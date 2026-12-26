@@ -74,7 +74,7 @@ crypto-bigint = { version = "0.7.10", default-features = false, features = ["all
 getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
 sha2 = { version = "0.10", optional = true }
 hmac = { version = "0.12", optional = true }
-hkdf = { version = "0.12", optional = true }
+hkdf = { version = "0.13", optional = true }
 ecdsa = { version = "0.17", optional = true, features = ["algorithm", "der"] }
 generic-array = { version = "0.14", optional = true }
 rand_core = { version = "0.6", optional = true }
