@@ -119,7 +119,7 @@ jobs:
             --cache "${RUNNER_TEMP}/tfc-cache" --output "${RUNNER_TEMP}/tfc-evidence"
       - name: Upload kernel and independent wire evidence
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: esp-tfc-kernel-evidence
           path: |
