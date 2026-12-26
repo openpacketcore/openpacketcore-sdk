@@ -13,13 +13,19 @@ not a complete product SBI stack by itself.
 ## API Shape
 
 - Headers and errors: `SbiHeaders`, `AuthorizationHeader`, `BearerToken`,
-  `RetryAfter`, `HeaderParseError`, header constants, `extract_bearer_token`,
-  and `extract_bearer_token_from_headers`.
-- ProblemDetails: `ProblemDetails`, `CauseCode`, `CauseCodeError`, and
-  `InvalidParam`.
+  `RetryAfter`, `HeaderParseError`, header constants, `DEFAULT_MESSAGE_PRIORITY`,
+  `cmp_message_priority`, `extract_bearer_token`, and
+  `extract_bearer_token_from_headers`.
+- ProblemDetails: `ProblemDetails` (implementing `axum::response::IntoResponse`
+  with `Content-Type: application/problem+json`), `PROBLEM_JSON_CONTENT_TYPE`,
+  `CauseCode`, `CauseCodeError`, and `InvalidParam`.
 - Auth: `SbiAuth`, `SbiAuthRequest`, `SbiAuthContext`, `ErasedAuthContext`,
   `SbiPeer`, `SbiAuthError`, `SbiJwtValidator`, `Jwk`, `Jwks`, `JwksResolver`,
-  `JwksCache`, `ClientTokenCache`, and `TokenProvider`.
+  `JwksCache`, `ClientTokenCache`, `TokenProvider`, and RFC 8414 metadata
+  discovery helpers (`oauth_authorization_server_metadata_url`,
+  `oauth_metadata_url_with_suffix`, `validate_oauth_issuer_url`,
+  `verify_oauth_metadata_issuer`, `OAuthAuthorizationServerMetadata`,
+  `OAuthMetadataError`, `WELL_KNOWN_OAUTH_AUTHORIZATION_SERVER`).
 - Client: `SbiClientBuilder`, `SbiClient`, `ClientMiddlewareShell`,
   `RequestDeadline`, `DeadlineError`, `CircuitBreaker`, `CircuitBreakers`, and
   `CircuitState`.

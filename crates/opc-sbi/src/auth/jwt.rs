@@ -296,10 +296,20 @@ impl SbiAuth for SbiJwtValidator {
             });
         }
 
-        // 2. Decode header to extract kid
+        // 2. Decode header to check algorithm and extract kid
         let header = decode_header(token.expose()).map_err(|_| SbiAuthError::Denied {
             reason: "invalid token header".to_string(),
         })?;
+
+        if header.alg != Algorithm::RS256 {
+            lock_or_recover(&opc_redaction::metrics::METRICS.sbi_oauth_validation_total)
+                .entry(("deny".to_string(), "unsupported_algorithm".to_string()))
+                .and_modify(|c| *c += 1)
+                .or_insert(1);
+            return Err(SbiAuthError::Denied {
+                reason: "unsupported token algorithm".to_string(),
+            });
+        }
 
         let kid = header.kid.ok_or_else(|| SbiAuthError::Denied {
             reason: "missing kid in token header".into(),
@@ -1045,5 +1055,54 @@ mod tests {
             Some("mock-instance")
         );
         assert_eq!(ctx.peer.nf_type.as_ref().map(|t| t.as_str()), Some("amf"));
+    }
+
+    #[tokio::test]
+    async fn non_rs256_algorithm_with_unknown_kid_is_denied_without_jwks_fetch() {
+        struct CountingEmptyResolver(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl JwksResolver for CountingEmptyResolver {
+            async fn fetch_jwks(&self) -> Result<Jwks, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Jwks { keys: vec![] })
+            }
+        }
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let validator = SbiJwtValidator::new(
+            Arc::new(CountingEmptyResolver(fetches.clone())),
+            Duration::from_secs(60),
+            AUD.to_string(),
+            ISS.to_string(),
+            true,
+            false,
+        );
+        let now = jsonwebtoken::get_current_timestamp();
+        let claims = SvidClaims {
+            iss: ISS.to_string(),
+            sub: SUB.to_string(),
+            aud: serde_json::Value::String(AUD.to_string()),
+            exp: now + 3600,
+            nbf: Some(now - 10),
+            scope: Some("nnrf-disc".to_string()),
+        };
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        header.kid = Some("untrusted-attacker-kid".to_string());
+        let forged_secret = jsonwebtoken::EncodingKey::from_secret(b"attacker-secret");
+        let token = jsonwebtoken::encode(&header, &claims, &forged_secret).unwrap();
+
+        let err = validator
+            .authorize(&auth_request(&token))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SbiAuthError::Denied { .. }),
+            "non-RS256 token must be Denied (401 invalid_token), got {err:?}"
+        );
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            0,
+            "non-RS256 header must not trigger JWKS fetch"
+        );
     }
 }

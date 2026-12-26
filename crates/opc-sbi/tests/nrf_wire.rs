@@ -462,3 +462,89 @@ async fn nrf_authoritative_absence_replaces_a_stale_positive() {
     assert!(client.discover(&query).await.is_err());
     assert_eq!(cache.lock().unwrap().lookup(&key), CacheLookup::Negative);
 }
+
+#[tokio::test]
+async fn nrf_profile_wire_serialization_covers_all_standard_types_statuses_and_full_heartbeat_response(
+) {
+    for (slug, expected_wire_type) in [
+        ("smf", "SMF"),
+        ("amf", "AMF"),
+        ("upf", "UPF"),
+        ("nrf", "NRF"),
+        ("udm", "UDM"),
+        ("ausf", "AUSF"),
+        ("pcf", "PCF"),
+        ("nssf", "NSSF"),
+        ("5g-eir", "5G_EIR"),
+        ("mb-smf", "MB_SMF"),
+    ] {
+        for (status, expected_wire_status) in [
+            (NfStatus::Registered, "REGISTERED"),
+            (NfStatus::Suspended, "SUSPENDED"),
+            (NfStatus::Undiscoverable, "UNDISCOVERABLE"),
+            (NfStatus::CanaryRelease, "CANARY_RELEASE"),
+        ] {
+            let mut p = profile();
+            p.nf_type = NfType::new(slug).unwrap();
+            p.nf_status = status.clone();
+            p.ipv4_addresses.clear();
+            p.plmn_list.clear();
+            p.s_nssais.clear();
+
+            let serialized = serde_json::to_value(&p).unwrap();
+            assert_eq!(serialized["nfType"], expected_wire_type);
+            assert_eq!(serialized["nfStatus"], expected_wire_status);
+            assert!(serialized.get("fqdn").is_none());
+            assert!(serialized.get("ipv4Addresses").is_none());
+            assert!(serialized.get("plmnList").is_none());
+            assert!(serialized.get("sNssais").is_none());
+            assert!(serialized.get("nfServices").is_none());
+
+            let decoded: NfProfile = serde_json::from_value(serialized).unwrap();
+            assert_eq!(decoded, p);
+        }
+    }
+
+    // TS 29.510 §5.2.2.2 / §5.2.2.3: NRF 201 Created registration and 200 OK PATCH
+    // responses return a full NFProfile body embedding `heartBeatTimer`.
+    let server = MockProducer::start().await;
+    let path = format!("/nnrf-nfm/v1/nf-instances/{ID}");
+    server.set_override(
+        &path,
+        StatusCode::CREATED,
+        HashMap::new(),
+        json!({
+            "nfInstanceId": ID,
+            "nfType": "SMF",
+            "nfStatus": "REGISTERED",
+            "heartBeatTimer": 25
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let client = NrfClient::with_default_client(server.url()).unwrap();
+    let mut smf_profile = profile();
+    smf_profile.nf_type = NfType::smf();
+    assert_eq!(
+        client.register(&smf_profile).await.unwrap(),
+        Duration::from_secs(25)
+    );
+
+    server.set_override(
+        &path,
+        StatusCode::OK,
+        HashMap::new(),
+        json!({
+            "nfInstanceId": ID,
+            "nfType": "SMF",
+            "nfStatus": "REGISTERED",
+            "heartBeatTimer": 42
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    assert_eq!(
+        client.heartbeat(&smf_profile.nf_instance_id).await.unwrap(),
+        Duration::from_secs(42)
+    );
+}

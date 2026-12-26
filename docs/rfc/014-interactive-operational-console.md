@@ -918,13 +918,20 @@ Provider-specific differences remain behind these ports. OIDC discovery and
 OpenShift OAuth authorization-server discovery are not assumed to be
 interchangeable, and workload identity is not described as human login.
 
-For OAuth authorization-server metadata, provider adapters MUST insert
-`/.well-known/oauth-authorization-server` between the HTTPS authority and the
-issuer path (RFC 8414 §3). For example, issuer `https://auth.example/tenant/a`
-maps to `https://auth.example/.well-known/oauth-authorization-server/tenant/a`.
-The returned `issuer` MUST exactly match the configured issuer. OIDC discovery
-uses its own provider rules. This is an adapter acceptance requirement; this
-RFC does not provide a metadata-discovery implementation.
+For OAuth authorization-server metadata, provider adapters MUST validate that
+the configured issuer identifier uses the `https` scheme with no query or
+fragment components (RFC 8414 §2), remove any terminating `/` from a non-empty
+issuer path component, and insert `/.well-known/oauth-authorization-server`
+between the HTTPS authority (`host[:port]`) and the issuer path (RFC 8414
+§§3, 3.1). For example, issuer `https://auth.example/tenant/a` (or
+`https://auth.example/tenant/a/`) maps to
+`https://auth.example/.well-known/oauth-authorization-server/tenant/a`. The
+returned `issuer` member MUST match the configured issuer code-point for
+code-point without normalization (RFC 8414 §§3.3, 4). Shared URL construction
+and metadata `issuer` verification helpers are provided by `opc-sbi::auth`
+(`oauth_authorization_server_metadata_url`, `verify_oauth_metadata_issuer`, and
+`OAuthAuthorizationServerMetadata`). OIDC discovery uses its own provider
+rules.
 
 ### 10.4 Native Interactive Flow
 

@@ -627,18 +627,23 @@ fn response_cache_lifetime(
         let Ok(value) = value.to_str() else {
             return Duration::ZERO;
         };
-        for directive in value.split(',') {
-            let (name, value) = directive
-                .trim()
+        let Some(directives) = split_cache_control_directives(value) else {
+            return Duration::ZERO;
+        };
+        for directive in directives {
+            let (name, arg) = directive
                 .split_once('=')
-                .map_or((directive.trim(), None), |(n, v)| {
-                    (n.trim(), Some(v.trim()))
-                });
+                .map_or((directive, None), |(n, v)| (n.trim(), Some(v.trim())));
+            if name.is_empty() {
+                continue;
+            }
             if name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache") {
                 return Duration::ZERO;
             }
             if name.eq_ignore_ascii_case("max-age") {
-                let Some(seconds) = value.and_then(|v| v.trim_matches('"').parse::<u64>().ok())
+                let Some(seconds) = arg
+                    .and_then(unquote_directive_value)
+                    .and_then(parse_delta_seconds)
                 else {
                     return Duration::ZERO;
                 };
@@ -647,25 +652,23 @@ fn response_cache_lifetime(
             }
         }
     }
-    let age = match headers.get(http::header::AGE) {
-        None => Duration::ZERO,
-        Some(value) => match value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) {
+    let age = match singleton_header_str(headers, http::header::AGE) {
+        Ok(None) => Duration::ZERO,
+        Ok(Some(value)) => match parse_delta_seconds(value.trim()) {
             Some(seconds) => Duration::from_secs(seconds),
             None => return Duration::ZERO,
         },
+        Err(()) => return Duration::ZERO,
     };
-    let apparent_age = match headers.get(http::header::DATE) {
-        None => Duration::ZERO,
-        Some(value) => match value
-            .to_str()
-            .ok()
-            .and_then(|v| crate::headers::parse_http_date(v).ok())
-        {
-            Some(date) => (time::OffsetDateTime::now_utc() - date)
+    let apparent_age = match singleton_header_str(headers, http::header::DATE) {
+        Ok(None) => Duration::ZERO,
+        Ok(Some(value)) => match crate::headers::parse_http_date(value.trim()) {
+            Ok(date) => (time::OffsetDateTime::now_utc() - date)
                 .try_into()
                 .unwrap_or(Duration::ZERO),
-            None => return Duration::ZERO,
+            Err(_) => return Duration::ZERO,
         },
+        Err(()) => return Duration::ZERO,
     };
     let lifetime = match (validity, max_age) {
         (Some(validity), Some(max_age)) => validity.min(max_age),
@@ -674,6 +677,75 @@ fn response_cache_lifetime(
         (None, None) => Duration::ZERO,
     };
     lifetime.saturating_sub(apparent_age.max(age.saturating_add(elapsed)))
+}
+
+fn split_cache_control_directives(value: &str) -> Option<Vec<&str>> {
+    let mut directives = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (idx, byte) in value.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_quotes = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_quotes = true,
+                b',' => {
+                    directives.push(value[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    directives.push(value[start..].trim());
+    Some(directives)
+}
+
+fn unquote_directive_value(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        let inner = rest.strip_suffix('"')?;
+        if inner.contains('"') || inner.contains('\\') {
+            return None;
+        }
+        Some(inner)
+    } else if raw.contains('"') {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+fn parse_delta_seconds(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn singleton_header_str(
+    headers: &http::HeaderMap,
+    name: http::header::HeaderName,
+) -> Result<Option<&str>, ()> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
 }
 
 fn percent_encode(value: &str) -> String {
@@ -881,5 +953,42 @@ mod tests {
 
         assert_eq!(ops.deregister_calls.load(Ordering::SeqCst), 1);
         assert_eq!(ops.heartbeat_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn discovery_cache_lifetime_enforces_rfc9111_delta_seconds_quotes_and_singleton_headers() {
+        // RFC 9111 §5.2: commas inside quoted-string directive values must not split directives.
+        let mut quoted = http::HeaderMap::new();
+        quoted.insert(
+            http::header::CACHE_CONTROL,
+            r#"private="a, max-age=0", max-age=30"#.parse().unwrap(),
+        );
+        assert_eq!(
+            response_cache_lifetime(&quoted, Some(Duration::from_secs(60)), Duration::ZERO),
+            Duration::from_secs(30)
+        );
+
+        // RFC 9111 §1.2.2: delta-seconds = 1*DIGIT (leading '+' is invalid).
+        for (header, value) in [
+            (http::header::CACHE_CONTROL, "max-age=+30"),
+            (http::header::AGE, "+10"),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(header, value.parse().unwrap());
+            assert_eq!(
+                response_cache_lifetime(&headers, Some(Duration::from_secs(60)), Duration::ZERO),
+                Duration::ZERO,
+                "must reject non-1*DIGIT delta-seconds: {value}"
+            );
+        }
+
+        // RFC 9110 §5.3 / RFC 9111 §5.1: duplicate singleton Age or Date headers must fail closed.
+        let mut dup_age = http::HeaderMap::new();
+        dup_age.append(http::header::AGE, "1".parse().unwrap());
+        dup_age.append(http::header::AGE, "999".parse().unwrap());
+        assert_eq!(
+            response_cache_lifetime(&dup_age, Some(Duration::from_secs(60)), Duration::ZERO),
+            Duration::ZERO
+        );
     }
 }
