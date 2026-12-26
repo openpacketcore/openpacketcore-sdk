@@ -1,11 +1,29 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    # The example uses path dependencies from the root workspace. Keep both
-    # lockfiles in the same update so inherited manifest changes stay buildable.
+    # Standalone example, fuzz, consumer-test, and vendored DTLS workspaces
+    # either carry path dependencies into the root workspace (inheriting exact
+    # pins such as opc-session-store's tokio pin) or are audited by CI lockfile
+    # and advisory gates. Keep all host lockfiles in the same grouped update;
+    # the four bpfel-unknown-none eBPF crates remain excluded so their pinned
+    # nightly/bpf-linker objects are only touched intentionally.
     directories:
       - /
+      - /crates/opc-gtpu-dataplane/fuzz
+      - /crates/opc-proto-diameter/fuzz
+      - /crates/opc-proto-eap/fuzz
+      - /crates/opc-proto-gre/fuzz
+      - /crates/opc-proto-gtpu/fuzz
+      - /crates/opc-proto-gtpv2c/fuzz
+      - /crates/opc-proto-ikev2/fuzz
+      - /crates/opc-proto-ikev2/tests/sa_init_initiator_consumer
+      - /crates/opc-proto-nas/fuzz
+      - /crates/opc-proto-ngap/fuzz
+      - /crates/opc-proto-pfcp/fuzz
+      - /crates/opc-proto-tft/fuzz
+      - /crates/opc-protocol/fuzz
       - /examples/smf-reference
+      - /vendor/dimpl
     schedule:
       interval: weekly
     groups:
