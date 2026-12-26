@@ -72,7 +72,7 @@ p384 = { version = "0.14", optional = true, features = ["ecdh"] }
 # Keep external consumers above the RUSTSEC-2026-0387 arithmetic floor.
 crypto-bigint = { version = "0.7.10", default-features = false, features = ["alloc", "zeroize"], optional = true }
 getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11", optional = true }
 hmac = { version = "0.12", optional = true }
 hkdf = { version = "0.12", optional = true }
 ecdsa = { version = "0.17", optional = true, features = ["algorithm", "der"] }
