@@ -66,7 +66,7 @@ x509-cert = { version = "0.2", default-features = false, optional = true }
 
 aws-lc-rs = { version = "^1.16", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 
-aes-gcm = { version = "0.10", optional = true }
+aes-gcm = { version = "0.11", optional = true }
 p256 = { version = "0.14", optional = true, features = ["ecdh"] }
 p384 = { version = "0.14", optional = true, features = ["ecdh"] }
 # Keep external consumers above the RUSTSEC-2026-0387 arithmetic floor.
