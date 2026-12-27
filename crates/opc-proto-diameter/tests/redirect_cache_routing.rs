@@ -337,7 +337,7 @@ fn rfc6733_redirect_precedence_ranks_session_user_realm_app_realm_app_host() {
     let full_ctx = RedirectRequestContext::new(APP_SWM)
         .with_origin_host("epdg.visited.invalid")
         .with_destination_realm("home.example.invalid")
-        .with_destination_host("orig-host.home.example.invalid")
+        .with_candidate_peer_host("agent.home.example.invalid")
         .with_session_id("sess-42")
         .with_user_name("alice@home.example.invalid");
 
@@ -718,4 +718,89 @@ fn swm_redirect_host_usage_converts_losslessly_with_routing_cache_usage() {
         );
         assert_eq!(SwmRedirectHostUsage::from(routing_usage), swm_usage);
     }
+}
+
+#[test]
+fn rfc6733_all_host_keys_on_redirect_generator_origin_host_for_realm_routed_requests() {
+    let t0 = Instant::now();
+    let mut cache = RedirectCache::with_defaults();
+
+    // Realm-routed initial request (Destination-Host omitted, e.g. initial SWm DER)
+    // sent to redirect-agent.home.example.invalid, which replies 3006 with ALL_HOST (5).
+    let realm_routed_req = request_wire(
+        APP_SWM,
+        b"epdg.visited.invalid",
+        b"home.example.invalid",
+        None,
+        Some(b"epdg;sess;initial-der"),
+        Some(b"subscriber@home.example.invalid"),
+        &[],
+    );
+    let all_host_ans = redirect_answer_wire(
+        APP_SWM,
+        true,
+        base::RESULT_CODE_DIAMETER_REDIRECT_INDICATION,
+        b"Redirect-Agent.Home.Example.Invalid.",
+        &["aaas://aaa1.home.example.invalid:5868;transport=sctp"],
+        Some(RedirectHostUsage::AllHost.value()),
+        Some(180),
+    );
+
+    let resolution = cache
+        .ingest_redirect_answer(
+            &decode_msg(&realm_routed_req),
+            &decode_msg(&all_host_ans),
+            t0,
+            DecodeContext::default(),
+        )
+        .expect("RFC 6733 §6.13 ALL_HOST keys on redirect answer Origin-Host even without Destination-Host");
+    assert!(resolution.was_cached());
+    assert_eq!(cache.len(), 1);
+
+    // 1. A subsequent realm-routed request (Destination-Host = None) that would be sent
+    //    to redirect-agent.home.example.invalid matches ALL_HOST via next-hop / candidate peer!
+    let next_hop_ctx = RedirectRequestContext::from_request(
+        &decode_msg(&realm_routed_req),
+        DecodeContext::default(),
+    )
+    .expect("extract request context")
+    .with_next_hop_host("redirect-agent.home.example.invalid");
+    let matched_peer = cache
+        .lookup(&next_hop_ctx, t0 + Duration::from_secs(10))
+        .expect("realm-routed request targeting redirect generator host matches ALL_HOST");
+    assert_eq!(matched_peer.usage(), RedirectHostUsage::AllHost);
+    assert_eq!(
+        matched_peer.targets()[0].host_identity(),
+        "aaa1.home.example.invalid"
+    );
+    let matched_wire_peer = cache
+        .lookup_request_for_peer(
+            &decode_msg(&realm_routed_req),
+            "REDIRECT-AGENT.HOME.EXAMPLE.INVALID.",
+            t0 + Duration::from_secs(10),
+            DecodeContext::default(),
+        )
+        .expect("lookup_request_for_peer succeeds")
+        .expect("wire realm-routed request matches ALL_HOST for candidate peer");
+    assert_eq!(matched_wire_peer.usage(), RedirectHostUsage::AllHost);
+
+    // 2. A host-routed request explicitly addressing Destination-Host = redirect-agent
+    //    for a different realm/application also matches ALL_HOST!
+    let direct_host_ctx = RedirectRequestContext::new(APP_S6B)
+        .with_origin_host("epdg.visited.invalid")
+        .with_destination_realm("other.example.invalid")
+        .with_destination_host("REDIRECT-AGENT.HOME.EXAMPLE.INVALID");
+    let matched_dest = cache
+        .lookup(&direct_host_ctx, t0 + Duration::from_secs(10))
+        .expect("Destination-Host matching redirect generator also hits ALL_HOST");
+    assert_eq!(matched_dest.usage(), RedirectHostUsage::AllHost);
+
+    // 3. A request that would be sent to a different peer does NOT match ALL_HOST.
+    let other_peer_ctx = RedirectRequestContext::new(APP_SWM)
+        .with_origin_host("epdg.visited.invalid")
+        .with_destination_realm("home.example.invalid")
+        .with_candidate_peer_host("other-agent.home.example.invalid");
+    assert!(cache
+        .lookup(&other_peer_ctx, t0 + Duration::from_secs(10))
+        .is_none());
 }

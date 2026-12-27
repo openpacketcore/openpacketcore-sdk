@@ -43,7 +43,7 @@ pub enum RedirectHostUsage {
     RealmAndApplication,
     /// `ALL_APPLICATION` (`4`): route all requests matching `Application-Id`.
     AllApplication,
-    /// `ALL_HOST` (`5`): route all requests matching `Destination-Host`.
+    /// `ALL_HOST` (`5`): route all requests that would be sent to the host that generated `Redirect-Host`.
     AllHost,
     /// `ALL_USER` (`6`): route all requests matching `User-Name`.
     AllUser,
@@ -364,6 +364,7 @@ pub struct RedirectRequestContext {
     origin_host: Option<Redacted<String>>,
     destination_realm: Option<Redacted<String>>,
     destination_host: Option<Redacted<String>>,
+    candidate_peer_host: Option<Redacted<String>>,
     session_id: Option<Sensitive<String>>,
     user_name: Option<Sensitive<String>>,
     route_records: Vec<Redacted<String>>,
@@ -378,6 +379,7 @@ impl RedirectRequestContext {
             origin_host: None,
             destination_realm: None,
             destination_host: None,
+            candidate_peer_host: None,
             session_id: None,
             user_name: None,
             route_records: Vec::new(),
@@ -457,6 +459,7 @@ impl RedirectRequestContext {
             origin_host,
             destination_realm,
             destination_host,
+            candidate_peer_host: None,
             session_id,
             user_name,
             route_records,
@@ -482,6 +485,21 @@ impl RedirectRequestContext {
     pub fn with_destination_host(mut self, host: impl Into<String>) -> Self {
         self.destination_host = Some(Redacted::from(host.into()));
         self
+    }
+
+    /// Attach the candidate peer / next-hop host to which an outbound request
+    /// would be sent (used to match RFC 6733 §6.13 `ALL_HOST` entries for
+    /// realm-routed requests).
+    #[must_use]
+    pub fn with_candidate_peer_host(mut self, host: impl Into<String>) -> Self {
+        self.candidate_peer_host = Some(Redacted::from(host.into()));
+        self
+    }
+
+    /// Alias for [`Self::with_candidate_peer_host`].
+    #[must_use]
+    pub fn with_next_hop_host(self, host: impl Into<String>) -> Self {
+        self.with_candidate_peer_host(host)
     }
 
     /// Attach `Session-Id` in zeroize-on-drop storage.
@@ -529,6 +547,10 @@ impl fmt::Debug for RedirectRequestContext {
                 &self.destination_realm.is_some(),
             )
             .field("destination_host_present", &self.destination_host.is_some())
+            .field(
+                "candidate_peer_host_present",
+                &self.candidate_peer_host.is_some(),
+            )
             .field("session_id_present", &self.session_id.is_some())
             .field("user_name_present", &self.user_name.is_some())
             .field("route_record_count", &self.route_records.len())
@@ -777,7 +799,7 @@ impl RedirectCache {
         self.prune_expired(now);
 
         let mut forbidden = self.collect_forbidden_hosts(request_ctx);
-        forbidden.insert(parsed.canonical_agent_host);
+        forbidden.insert(parsed.canonical_agent_host.clone());
 
         let mut usable_targets = Vec::with_capacity(parsed.targets.len());
         let mut seen_uris: HashSet<String> = HashSet::with_capacity(parsed.targets.len());
@@ -813,7 +835,7 @@ impl RedirectCache {
             .checked_add(Duration::from_secs(u64::from(ttl_secs)))
             .ok_or(RedirectError::new(RedirectErrorCode::CacheTimeOverflow))?;
 
-        let scope_key = build_scope_key(usage, request_ctx)?;
+        let scope_key = build_scope_key(usage, request_ctx, &parsed.canonical_agent_host)?;
 
         if !self.entries.contains_key(&scope_key) && self.entries.len() >= self.config.max_entries {
             self.evict_one();
@@ -846,6 +868,21 @@ impl RedirectCache {
         ctx: DecodeContext,
     ) -> Result<Option<CachedRedirectMatch>, RedirectError> {
         let request_ctx = RedirectRequestContext::from_request(request, ctx)?;
+        Ok(self.lookup(&request_ctx, now))
+    }
+
+    /// Prune expired entries and look up the highest-precedence redirect route
+    /// for a wire request that would be sent to `candidate_peer_host` (matching
+    /// RFC 6733 §6.13 `ALL_HOST` entries even when `Destination-Host` is omitted).
+    pub fn lookup_request_for_peer(
+        &mut self,
+        request: &Message<'_>,
+        candidate_peer_host: &str,
+        now: Instant,
+        ctx: DecodeContext,
+    ) -> Result<Option<CachedRedirectMatch>, RedirectError> {
+        let request_ctx = RedirectRequestContext::from_request(request, ctx)?
+            .with_candidate_peer_host(candidate_peer_host);
         Ok(self.lookup(&request_ctx, now))
     }
 
@@ -1086,6 +1123,7 @@ fn parse_redirect_answer(
 fn build_scope_key(
     usage: RedirectHostUsage,
     ctx: &RedirectRequestContext,
+    canonical_redirect_generator_host: &str,
 ) -> Result<RedirectScopeKey, RedirectError> {
     match usage {
         RedirectHostUsage::DontCache => Err(RedirectError::new(RedirectErrorCode::MalformedAvp)),
@@ -1125,14 +1163,12 @@ fn build_scope_key(
             Ok(RedirectScopeKey::Realm(Redacted::from(canonical)))
         }
         RedirectHostUsage::AllApplication => Ok(RedirectScopeKey::Application(ctx.application_id)),
-        RedirectHostUsage::AllHost => {
-            let host = ctx
-                .destination_host
-                .as_ref()
-                .ok_or(RedirectError::new(RedirectErrorCode::MissingScopeAttribute))?;
-            let canonical = canonicalize_ascii_identity(host.as_ref())?;
-            Ok(RedirectScopeKey::Host(Redacted::from(canonical)))
-        }
+        // RFC 6733 §6.13: ALL_HOST (5) redirects all messages that would be sent
+        // to the host that generated the Redirect-Host AVP (the 3006 answer's
+        // Origin-Host), even when the redirected request was realm-routed.
+        RedirectHostUsage::AllHost => Ok(RedirectScopeKey::Host(Redacted::from(
+            canonical_redirect_generator_host.to_owned(),
+        ))),
     }
 }
 
@@ -1140,7 +1176,7 @@ fn candidate_scope_keys_in_precedence_order(ctx: &RedirectRequestContext) -> Vec
     // Exact RFC 6733 §6.13 precedence order:
     // 1. ALL_SESSION, 2. ALL_USER, 3. REALM_AND_APPLICATION,
     // 4. ALL_REALM, 5. ALL_APPLICATION, 6. ALL_HOST.
-    let mut keys = Vec::with_capacity(6);
+    let mut keys = Vec::with_capacity(7);
     if let Some(sid) = ctx.session_id.as_ref().filter(|s| !s.as_ref().is_empty()) {
         keys.push(RedirectScopeKey::Session(sid.clone()));
     }
@@ -1158,9 +1194,19 @@ fn candidate_scope_keys_in_precedence_order(ctx: &RedirectRequestContext) -> Vec
         }
     }
     keys.push(RedirectScopeKey::Application(ctx.application_id));
-    if let Some(host) = ctx.destination_host.as_ref() {
-        if let Ok(canonical) = canonicalize_ascii_identity(host.as_ref()) {
+
+    let mut pushed_peer_host: Option<String> = None;
+    if let Some(peer_host) = ctx.candidate_peer_host.as_ref() {
+        if let Ok(canonical) = canonicalize_ascii_identity(peer_host.as_ref()) {
+            pushed_peer_host = Some(canonical.clone());
             keys.push(RedirectScopeKey::Host(Redacted::from(canonical)));
+        }
+    }
+    if let Some(dest_host) = ctx.destination_host.as_ref() {
+        if let Ok(canonical) = canonicalize_ascii_identity(dest_host.as_ref()) {
+            if pushed_peer_host.as_deref() != Some(canonical.as_str()) {
+                keys.push(RedirectScopeKey::Host(Redacted::from(canonical)));
+            }
         }
     }
     keys
