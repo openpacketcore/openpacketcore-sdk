@@ -2,8 +2,10 @@ use std::fmt;
 use std::io;
 use std::net::Shutdown;
 use std::num::NonZeroU64;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use opc_proto_diameter::peer::{
@@ -25,7 +27,7 @@ use opc_tls::{
 };
 use opc_types::{SpiffeId, Timestamp};
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::rustls::{self, CipherSuite, ProtocolVersion};
@@ -822,7 +824,7 @@ impl fmt::Debug for DiameterTlsAcceptor {
 /// without exposing raw I/O or mutable peer-session state.
 pub struct DiameterTlsConnection {
     io: Box<dyn DiameterIo>,
-    shutdown: Arc<std::net::TcpStream>,
+    shutdown: Arc<SharedTcpHandle>,
     session: PeerSession,
     generation: PeerSessionGeneration,
     evidence: DiameterTlsEvidence,
@@ -1249,6 +1251,9 @@ impl DiameterTlsConnection {
         let message = match read_frame(&mut *self.io, self.frame_limits, deadline).await {
             Ok(message) => message,
             Err(error) => {
+                if error == DiameterTlsError::InvalidFrame {
+                    self.shutdown.abort_on_wire();
+                }
                 return Err(
                     if retirement_required(
                         &self.material_status,
@@ -1320,6 +1325,180 @@ impl fmt::Debug for DiameterTlsConnection {
     }
 }
 
+struct SharedTcpState {
+    stream: Option<TcpStream>,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+}
+
+pub(crate) struct SharedTcpHandle {
+    state: Mutex<SharedTcpState>,
+}
+
+impl SharedTcpHandle {
+    fn new(stream: TcpStream) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SharedTcpState {
+                stream: Some(stream),
+                read_waker: None,
+                write_waker: None,
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SharedTcpState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn close_graceful(&self) -> io::Result<()> {
+        let (tcp, read_waker, write_waker) = {
+            let mut guard = self.lock();
+            (
+                guard.stream.take(),
+                guard.read_waker.take(),
+                guard.write_waker.take(),
+            )
+        };
+        if let Some(waker) = read_waker {
+            waker.wake();
+        }
+        if let Some(waker) = write_waker {
+            waker.wake();
+        }
+        let Some(tcp) = tcp else {
+            return Ok(());
+        };
+        if let Ok(std_tcp) = tcp.into_std() {
+            match std_tcp.shutdown(Shutdown::Both) {
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+                other => other,
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn abort_on_wire(&self) {
+        let (tcp, read_waker, write_waker) = {
+            let mut guard = self.lock();
+            (
+                guard.stream.take(),
+                guard.read_waker.take(),
+                guard.write_waker.take(),
+            )
+        };
+        if let Some(tcp) = tcp {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                let _ = opc_sctp::set_socket_abort_on_close(tcp.as_fd());
+            }
+            // Drop the sole open descriptor immediately without Shutdown::Both
+            // or TLS close_notify so the kernel TCP stack emits an immediate RST.
+            drop(tcp);
+        }
+        if let Some(waker) = read_waker {
+            waker.wake();
+        }
+        if let Some(waker) = write_waker {
+            waker.wake();
+        }
+    }
+}
+
+impl ProtectedFrameTransportClose for SharedTcpHandle {
+    fn close(&self) {
+        let _ = self.close_graceful();
+    }
+
+    fn abort(&self) {
+        self.abort_on_wire();
+    }
+}
+
+pub(crate) struct AbortableTcpStream {
+    handle: Arc<SharedTcpHandle>,
+}
+
+impl AsyncRead for AbortableTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut guard = self.handle.lock();
+        let Some(stream) = guard.stream.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "TCP transport is closed",
+            )));
+        };
+        let poll = Pin::new(stream).poll_read(cx, buf);
+        if poll.is_pending() {
+            guard.read_waker = Some(cx.waker().clone());
+        } else {
+            guard.read_waker = None;
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for AbortableTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut guard = self.handle.lock();
+        let Some(stream) = guard.stream.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "TCP transport is closed",
+            )));
+        };
+        let poll = Pin::new(stream).poll_write(cx, buf);
+        if poll.is_pending() {
+            guard.write_waker = Some(cx.waker().clone());
+        } else {
+            guard.write_waker = None;
+        }
+        poll
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut guard = self.handle.lock();
+        let Some(stream) = guard.stream.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "TCP transport is closed",
+            )));
+        };
+        let poll = Pin::new(stream).poll_flush(cx);
+        if poll.is_pending() {
+            guard.write_waker = Some(cx.waker().clone());
+        } else {
+            guard.write_waker = None;
+        }
+        poll
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut guard = self.handle.lock();
+        let Some(stream) = guard.stream.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let poll = Pin::new(stream).poll_shutdown(cx);
+        if poll.is_pending() {
+            guard.write_waker = Some(cx.waker().clone());
+        } else {
+            guard.write_waker = None;
+        }
+        poll
+    }
+}
+
 pub(crate) struct HandshakeValue {
     io: Box<dyn DiameterIo>,
     shutdown: SocketShutdownGuard,
@@ -1330,29 +1509,33 @@ pub(crate) struct HandshakeValue {
 }
 
 pub(crate) struct SocketShutdownGuard {
-    socket: std::net::TcpStream,
+    handle: Arc<SharedTcpHandle>,
     armed: bool,
 }
 
 impl SocketShutdownGuard {
-    const fn new(socket: std::net::TcpStream) -> Self {
+    const fn new(handle: Arc<SharedTcpHandle>) -> Self {
         Self {
-            socket,
+            handle,
             armed: true,
         }
     }
 
-    fn into_shared(mut self) -> io::Result<Arc<std::net::TcpStream>> {
-        let shared = Arc::new(self.socket.try_clone()?);
+    fn abort(mut self) {
         self.armed = false;
-        Ok(shared)
+        self.handle.abort_on_wire();
+    }
+
+    fn into_shared(mut self) -> Arc<SharedTcpHandle> {
+        self.armed = false;
+        Arc::clone(&self.handle)
     }
 }
 
 impl Drop for SocketShutdownGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.socket.shutdown(Shutdown::Both);
+            let _ = self.handle.close_graceful();
         }
     }
 }
@@ -1361,7 +1544,7 @@ struct ConnectionOperationGuard<'a> {
     session: &'a mut PeerSession,
     generation: PeerSessionGeneration,
     closed: &'a mut bool,
-    shutdown: &'a std::net::TcpStream,
+    shutdown: &'a SharedTcpHandle,
     armed: bool,
 }
 
@@ -1370,7 +1553,7 @@ impl<'a> ConnectionOperationGuard<'a> {
         session: &'a mut PeerSession,
         generation: PeerSessionGeneration,
         closed: &'a mut bool,
-        shutdown: &'a std::net::TcpStream,
+        shutdown: &'a SharedTcpHandle,
     ) -> Self {
         Self {
             session,
@@ -1398,24 +1581,24 @@ fn poison_connection(
     session: &mut PeerSession,
     generation: PeerSessionGeneration,
     closed: &mut bool,
-    shutdown: &std::net::TcpStream,
+    shutdown: &SharedTcpHandle,
 ) -> io::Result<()> {
     *closed = true;
     let _ = session.fail_on(generation, PeerSessionBlocker::SessionFailed);
-    shutdown.shutdown(Shutdown::Both)
+    shutdown.close_graceful()
 }
 
 pub(crate) struct RetirementTask {
     task: tokio::task::JoinHandle<()>,
-    shutdown: Arc<std::net::TcpStream>,
+    shutdown: Arc<SharedTcpHandle>,
 }
 
 impl Drop for RetirementTask {
     fn drop(&mut self) {
         // Abort scheduling is not a synchronous lifetime boundary. Close the
-        // duplicated socket first so ordinary handle drop cannot leave a live
-        // peer connection while the runtime is starved.
-        let _ = self.shutdown.shutdown(Shutdown::Both);
+        // sole owned socket descriptor first so ordinary handle drop cannot
+        // leave a live peer connection while the runtime is starved.
+        let _ = self.shutdown.close_graceful();
         self.task.abort();
     }
 }
@@ -1517,10 +1700,7 @@ pub(crate) fn finish_connection(
         material.certificate_chain_expires_at(),
         value.peer.certificate_chain_expires_at(),
     );
-    let shutdown = value
-        .shutdown
-        .into_shared()
-        .map_err(|_| DiameterTlsError::Transport)?;
+    let shutdown = value.shutdown.into_shared();
     let (retired, retirement_task) = spawn_retirement_task(
         material_rx.clone(),
         material.epoch(),
@@ -1576,67 +1756,18 @@ fn capabilities_outcome(readiness: PeerSessionReadiness) -> DiameterCapabilities
 
 fn tcp_with_shutdown_handle(
     tcp: TcpStream,
-) -> Result<(TcpStream, SocketShutdownGuard), HandshakeOperationError> {
-    let shutdown = match duplicate_shutdown_socket(&tcp) {
-        Ok(shutdown) => shutdown,
-        Err(_) => {
-            full_close_tokio_socket(tcp);
-            return Err(HandshakeOperationError::Transport);
-        }
+) -> Result<(AbortableTcpStream, SocketShutdownGuard), HandshakeOperationError> {
+    let handle = SharedTcpHandle::new(tcp);
+    let stream = AbortableTcpStream {
+        handle: Arc::clone(&handle),
     };
-    let shutdown = SocketShutdownGuard::new(shutdown);
-    // The duplicate guard is armed before Tokio deregistration. If `into_std`
-    // fails, Tokio's consuming API drops its inaccessible inner descriptor and
-    // this guard still issues Shutdown::Both through the duplicate.
-    let tcp = tcp
-        .into_std()
-        .map_err(|_| HandshakeOperationError::Transport)?;
-    let tcp = TcpStream::from_std(tcp).map_err(|_| HandshakeOperationError::Transport)?;
-    Ok((tcp, shutdown))
-}
-
-#[cfg_attr(
-    unix,
-    expect(
-        clippy::disallowed_methods,
-        reason = "the TCP socket needs an independent shutdown handle; it cannot be a SQLite inode"
-    )
-)]
-fn duplicate_shutdown_socket(tcp: &TcpStream) -> io::Result<std::net::TcpStream> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd;
-
-        tcp.as_fd().try_clone_to_owned().map(Into::into)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsSocket;
-
-        tcp.as_socket().try_clone_to_owned().map(Into::into)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = tcp;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TCP shutdown-handle duplication is unsupported on this platform",
-        ))
-    }
-}
-
-fn full_close_tokio_socket(tcp: TcpStream) {
-    // `into_std` consumes `tcp` and returns no recoverable socket on
-    // deregistration failure; in that case Tokio drops the descriptor. When it
-    // succeeds, explicitly full-close rather than relying on descriptor drop.
-    if let Ok(tcp) = tcp.into_std() {
-        let _ = tcp.shutdown(Shutdown::Both);
-    }
+    let shutdown = SocketShutdownGuard::new(handle);
+    Ok((stream, shutdown))
 }
 
 pub(crate) fn bind_inband_socket(
     tcp: TcpStream,
-) -> Result<(TcpStream, SocketShutdownGuard), DiameterTlsError> {
+) -> Result<(AbortableTcpStream, SocketShutdownGuard), DiameterTlsError> {
     tcp_with_shutdown_handle(tcp).map_err(|_| DiameterTlsError::Transport)
 }
 
@@ -1649,11 +1780,20 @@ pub(crate) fn fail_inband_socket(
     drop(shutdown);
 }
 
+pub(crate) fn abort_inband_socket(
+    session: &mut PeerSession,
+    generation: PeerSessionGeneration,
+    shutdown: SocketShutdownGuard,
+) {
+    let _ = session.fail_on(generation, PeerSessionBlocker::SessionFailed);
+    shutdown.abort();
+}
+
 pub(crate) async fn upgrade_client_socket(
     tls_config: &AuthenticatedClientConfig,
     expected_peer: &ExpectedPeerIdentity,
     policy: DiameterTlsPolicy,
-    tcp: TcpStream,
+    tcp: AbortableTcpStream,
     shutdown: SocketShutdownGuard,
     server_name: ServerName<'static>,
     deadline: Instant,
@@ -1708,7 +1848,7 @@ pub(crate) async fn upgrade_server_socket(
     tls_config: &AuthenticatedServerConfig,
     expected_peer: &ExpectedPeerIdentity,
     policy: DiameterTlsPolicy,
-    tcp: TcpStream,
+    tcp: AbortableTcpStream,
     shutdown: SocketShutdownGuard,
     deadline: Instant,
 ) -> Result<(HandshakeValue, TlsAdmittedConnection), DiameterTlsError> {
@@ -1820,7 +1960,7 @@ fn spawn_retirement_task(
     mut material_rx: TlsMaterialStatusReceiver,
     admitted_epoch: TlsMaterialEpoch,
     hard_deadline: Instant,
-    shutdown: Arc<std::net::TcpStream>,
+    shutdown: Arc<SharedTcpHandle>,
 ) -> (Arc<AtomicBool>, RetirementTask) {
     let retired = Arc::new(AtomicBool::new(false));
     let task_retired = Arc::clone(&retired);
@@ -1841,7 +1981,7 @@ fn spawn_retirement_task(
             }
         }
         task_retired.store(true, Ordering::Release);
-        let _ = task_shutdown.shutdown(Shutdown::Both);
+        let _ = task_shutdown.close_graceful();
     });
     (retired, RetirementTask { task, shutdown })
 }

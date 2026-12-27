@@ -54,6 +54,13 @@ use opc_gtpu_ebpf_common::{
 
 use crate::model::GtpBearerMark;
 
+mod ipv6_fragment;
+pub use ipv6_fragment::{
+    Ipv6ExpiredFragmentTrain, Ipv6FragmentReassembler, Ipv6FragmentReassemblyConfig,
+    Ipv6FragmentReassemblyCounters, Ipv6FragmentReassemblyError, Ipv6FragmentReassemblyKey,
+    Ipv6FragmentReassemblyOutcome, IPV6_FRAGMENT_REASSEMBLY_TIMEOUT,
+};
+
 // The reassembly bounds type and the GTP-U service port are referenced only by
 // the sysctl and socket surfaces below, which are themselves Linux-only, so
 // their imports carry the same gate instead of an `allow(unused_imports)`.

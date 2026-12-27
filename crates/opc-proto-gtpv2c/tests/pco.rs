@@ -1982,3 +1982,84 @@ fn failure_policy_asymmetry_is_deliberate_ipcp_unit_local_vs_address_whole_value
     assert_eq!(outcome.configuration(), &expected);
     assert!(outcome.ipcp_discards().is_empty());
 }
+
+#[test]
+fn network_encoder_round_trips_ipcp_dns_options_alongside_3gpp_containers() {
+    use opc_proto_gtpv2c::PcoEncodeError;
+
+    let request = PcoRequest {
+        p_cscf: Some(PcscfRequest::addresses(PcscfAddressRequest::Ipv4AndIpv6)),
+        dns_server_ipv6: true,
+        dns_server_ipv4: true,
+        ipv4_link_mtu: true,
+        ipcp_dns: IpcpDnsRequest {
+            primary_dns: true,
+            secondary_dns: true,
+            identifier: 0x4b,
+        },
+    };
+    let request_wire = request.encode_request_contents();
+    assert_eq!(request_wire[0], 0x80);
+    assert_eq!(&request_wire[1..3], &[0x80, 0x21]);
+
+    let response_cfg = PcoAddressConfiguration {
+        p_cscf_ipv6: vec![[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]],
+        dns_server_ipv6: vec![[
+            0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88,
+        ]],
+        p_cscf_ipv4: vec![[198, 51, 100, 10]],
+        dns_server_ipv4: vec![[9, 9, 9, 9]],
+        ipcp_primary_dns: Some([8, 8, 8, 8]),
+        ipcp_secondary_dns: Some([1, 1, 1, 1]),
+        ipv4_link_mtu: Some(1400),
+    };
+
+    let response_wire = response_cfg
+        .encode_network_contents(Some(request.ipcp_dns.identifier))
+        .expect("valid network-to-MS PCO encodes");
+    // TS 24.008 §10.5.6.3: IPCP 0x8021 precedes all additional-parameter containers.
+    assert_eq!(
+        &response_wire[0..8],
+        &[0x80, 0x80, 0x21, 16, 3, 0x4b, 0, 16]
+    );
+    PcoAddressConfiguration::validate_network_contents_ipcp_syntax(&response_wire)
+        .expect("encoded IPCP unit satisfies RFC 1661 / RFC 1877 syntax");
+
+    let decoded = PcoAddressConfiguration::decode_network_contents_correlated(
+        &response_wire,
+        IpcpNakCorrelation::for_request(request.ipcp_dns),
+    )
+    .expect("encoded network PCO decodes cleanly");
+    assert!(decoded.ipcp_discards().is_empty());
+    assert_eq!(decoded.configuration(), &response_cfg);
+    assert_eq!(
+        decoded.configuration().dns_server_ipv4_all(),
+        vec![[9, 9, 9, 9], [8, 8, 8, 8], [1, 1, 1, 1]]
+    );
+
+    // Empty configuration encodes to empty Vec; invalid sender shapes fail closed.
+    assert_eq!(
+        PcoAddressConfiguration::default().encode_network_contents(None),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        response_cfg.encode_network_contents(None),
+        Err(PcoEncodeError::MissingIpcpIdentifier)
+    );
+    let zero_ipcp = PcoAddressConfiguration {
+        ipcp_primary_dns: Some([0; 4]),
+        ..PcoAddressConfiguration::default()
+    };
+    assert_eq!(
+        zero_ipcp.encode_network_contents(Some(1)),
+        Err(PcoEncodeError::AllZeroIpcpDnsAddress)
+    );
+    let tiny_mtu = PcoAddressConfiguration {
+        ipv4_link_mtu: Some(67),
+        ..PcoAddressConfiguration::default()
+    };
+    assert_eq!(
+        tiny_mtu.encode_network_contents(None),
+        Err(PcoEncodeError::Ipv4LinkMtuBelowMinimum)
+    );
+}

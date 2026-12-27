@@ -45,6 +45,17 @@ impl RecordStreams {
         self.count
     }
 
+    pub(in crate::dtls) fn with_capacity(
+        mut self,
+        capacity: usize,
+    ) -> Result<Self, DiameterTlsError> {
+        if self.pending.len() > capacity {
+            return Err(DiameterTlsError::Transport);
+        }
+        self.capacity = capacity;
+        Ok(self)
+    }
+
     pub(in crate::dtls) fn remember(
         &mut self,
         message: &SctpUserMessage,

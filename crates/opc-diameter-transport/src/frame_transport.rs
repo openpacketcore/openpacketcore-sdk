@@ -1,7 +1,6 @@
 //! Complete-frame seam between protected transports and the peer runtime.
 
 use std::future::Future;
-use std::net::Shutdown;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +33,30 @@ pub(crate) trait ProtectedFrameReceiver: Send {
         completion_timeout: Duration,
         hard_deadline: Instant,
     ) -> FrameTransportFuture<'_, Bytes>;
+
+    fn receive_frame_with_metadata(
+        &mut self,
+        limits: DiameterFrameLimits,
+        completion_timeout: Duration,
+        hard_deadline: Instant,
+    ) -> FrameTransportFuture<'_, ReceivedProtectedFrame> {
+        Box::pin(async move {
+            let wire = self
+                .receive_frame(limits, completion_timeout, hard_deadline)
+                .await?;
+            Ok(ReceivedProtectedFrame {
+                wire,
+                sctp_stream_id: None,
+            })
+        })
+    }
+}
+
+/// One complete Diameter wire frame received from a protected transport with
+/// optional carrier metadata.
+pub(crate) struct ReceivedProtectedFrame {
+    pub(crate) wire: Bytes,
+    pub(crate) sctp_stream_id: Option<u16>,
 }
 
 /// Send side of one protected transport that emits one complete Diameter
@@ -55,6 +78,21 @@ pub(crate) trait ProtectedFrameSender: Send {
         limits: DiameterFrameLimits,
         deadline: Instant,
     ) -> FrameTransportFuture<'a, ()>;
+
+    fn send_frame_on_stream<'a>(
+        &'a mut self,
+        wire: &'a [u8],
+        stream_id: Option<u16>,
+        limits: DiameterFrameLimits,
+        deadline: Instant,
+    ) -> FrameTransportFuture<'a, ()> {
+        Box::pin(async move {
+            if stream_id.is_some() {
+                return Err(DiameterTlsError::Transport);
+            }
+            self.send_frame(wire, limits, deadline).await
+        })
+    }
 }
 
 /// Synchronous full-close authority shared by every runtime lifetime guard.
@@ -66,9 +104,9 @@ pub(crate) trait ProtectedFrameSender: Send {
 pub(crate) trait ProtectedFrameTransportClose: Send + Sync {
     fn close(&self);
 
-    /// Terminate an unparseable stream. SCTP overrides this with the wire
-    /// ABORT required by RFC 6733 section 2.1. The TCP fallback uses graceful
-    /// shutdown and does not yet provide the required TCP RST.
+    /// Terminate an unparseable stream via RFC 6733 section 2.1 wire reset:
+    /// TCP/TLS emits a TCP `RST` (zero `SO_LINGER` without TLS `close_notify`
+    /// or `FIN`), and SCTP/DTLS emits an SCTP `ABORT`.
     fn abort(&self) {
         self.close();
     }
@@ -157,11 +195,5 @@ where
         deadline: Instant,
     ) -> FrameTransportFuture<'a, ()> {
         Box::pin(write_wire_frame(&mut self.writer, wire, limits, deadline))
-    }
-}
-
-impl ProtectedFrameTransportClose for std::net::TcpStream {
-    fn close(&self) {
-        let _ = self.shutdown(Shutdown::Both);
     }
 }

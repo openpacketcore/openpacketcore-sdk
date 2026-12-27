@@ -444,6 +444,144 @@ pub fn delete_auth_key(fd: BorrowedFd<'_>, assoc_id: AssocId, key_id: u16) -> io
     platform::delete_auth_key(fd, assoc_id, key_id)
 }
 
+/// Maximum explicit stream identifiers accepted in one `SCTP_RESET_STREAMS` call.
+///
+/// Keeping a fixed ceiling prevents unbounded option buffers at the UAPI boundary;
+/// an empty slice requests resetting all streams per RFC 6525 section 6.3.2.
+pub const MAX_SCTP_RESET_STREAMS: usize = 64;
+
+/// RFC 6525 section 6.3.1 `SCTP_ENABLE_STREAM_RESET` policy flags.
+///
+/// All flags default to `false`, matching the RFC 6525 default of denying all
+/// incoming `RE-CONFIG` requests unless explicitly enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamResetConfig {
+    /// Process received incoming/outgoing SSN reset requests (`SCTP_ENABLE_RESET_STREAM_REQ`, `0x01`).
+    pub reset_stream_req: bool,
+    /// Process received SSN/TSN association reset requests (`SCTP_ENABLE_RESET_ASSOC_REQ`, `0x02`).
+    pub reset_assoc_req: bool,
+    /// Process received add-streams requests (`SCTP_ENABLE_CHANGE_ASSOC_REQ`, `0x04`).
+    pub change_assoc_req: bool,
+}
+
+impl StreamResetConfig {
+    /// Return whether any RFC 6525 stream reconfiguration capability is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        self.reset_stream_req || self.reset_assoc_req || self.change_assoc_req
+    }
+
+    /// Encode into the Linux `SCTP_ENABLE_STREAM_RESET` `assoc_value` bitmask.
+    #[must_use]
+    pub const fn to_bits(self) -> u32 {
+        (if self.reset_stream_req { 0x01 } else { 0 })
+            | (if self.reset_assoc_req { 0x02 } else { 0 })
+            | (if self.change_assoc_req { 0x04 } else { 0 })
+    }
+
+    /// Decode a Linux `SCTP_ENABLE_STREAM_RESET` `assoc_value` bitmask,
+    /// rejecting unknown flags outside `SCTP_ENABLE_STRRESET_MASK` (`0x07`).
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits & !0x07 != 0 {
+            return None;
+        }
+        Some(Self {
+            reset_stream_req: bits & 0x01 != 0,
+            reset_assoc_req: bits & 0x02 != 0,
+            change_assoc_req: bits & 0x04 != 0,
+        })
+    }
+}
+
+/// RFC 6525 section 6.3.2 `SCTP_RESET_STREAMS` direction selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamResetDirection {
+    /// Request reset of incoming streams (`SCTP_STREAM_RESET_INCOMING`, `0x01`).
+    Incoming,
+    /// Request reset of outgoing streams (`SCTP_STREAM_RESET_OUTGOING`, `0x02`).
+    Outgoing,
+    /// Request reset of both incoming and outgoing streams (`0x03`).
+    Both,
+}
+
+impl StreamResetDirection {
+    /// Encode into the Linux `sctp_reset_streams.srs_flags` bitmask.
+    #[must_use]
+    pub const fn to_flags(self) -> u16 {
+        match self {
+            Self::Incoming => 0x01,
+            Self::Outgoing => 0x02,
+            Self::Both => 0x03,
+        }
+    }
+}
+
+/// Enable or disable negotiation of RFC 6525 Stream Reconfiguration (`RECONF`)
+/// for future associations via `SCTP_RECONFIG_SUPPORTED` (`117`).
+///
+/// Linux requires `SCTP_RECONFIG_SUPPORTED` to be enabled before `listen` or
+/// `connect` when `sysctl net.sctp.reconf_enable` is `0`, otherwise
+/// `SCTP_RESET_STREAMS`, `SCTP_RESET_ASSOC`, and `SCTP_ADD_STREAMS` fail with
+/// `ENOPROTOOPT`.
+pub fn set_reconfig_supported(fd: BorrowedFd<'_>, enabled: bool) -> io::Result<()> {
+    platform::set_reconfig_supported(fd, enabled)
+}
+
+/// Read back whether RFC 6525 Stream Reconfiguration (`RECONF`) is enabled or
+/// negotiated via `SCTP_RECONFIG_SUPPORTED` (`117`).
+pub fn peer_reconfig_supported(fd: BorrowedFd<'_>, assoc_id: AssocId) -> io::Result<bool> {
+    platform::peer_reconfig_supported(fd, assoc_id)
+}
+
+/// Configure `SCTP_ENABLE_STREAM_RESET` (RFC 6525 section 6.3.1).
+///
+/// The association identifier is ignored on one-to-one sockets.
+pub fn set_stream_reset_config(
+    fd: BorrowedFd<'_>,
+    assoc_id: AssocId,
+    config: StreamResetConfig,
+) -> io::Result<()> {
+    platform::set_stream_reset_config(fd, assoc_id, config)
+}
+
+/// Read back `SCTP_ENABLE_STREAM_RESET` (RFC 6525 section 6.3.1).
+pub fn stream_reset_config(fd: BorrowedFd<'_>, assoc_id: AssocId) -> io::Result<StreamResetConfig> {
+    platform::stream_reset_config(fd, assoc_id)
+}
+
+/// Initiate an incoming and/or outgoing stream SSN reset via `SCTP_RESET_STREAMS`
+/// (RFC 6525 section 6.3.2).
+///
+/// An empty `streams` slice resets all streams in the selected direction(s).
+/// Lists exceeding [`MAX_SCTP_RESET_STREAMS`] are rejected with `InvalidInput`.
+pub fn reset_streams(
+    fd: BorrowedFd<'_>,
+    assoc_id: AssocId,
+    direction: StreamResetDirection,
+    streams: &[u16],
+) -> io::Result<()> {
+    platform::reset_streams(fd, assoc_id, direction, streams)
+}
+
+/// Initiate an association SSN/TSN reset via `SCTP_RESET_ASSOC` (RFC 6525 section 6.3.3).
+pub fn reset_association(fd: BorrowedFd<'_>, assoc_id: AssocId) -> io::Result<()> {
+    platform::reset_association(fd, assoc_id)
+}
+
+/// Request additional incoming and/or outgoing streams via `SCTP_ADD_STREAMS`
+/// (RFC 6525 section 6.3.4).
+///
+/// Rejects `(0, 0)` with `InvalidInput`.
+pub fn add_streams(
+    fd: BorrowedFd<'_>,
+    assoc_id: AssocId,
+    inbound_streams: u16,
+    outbound_streams: u16,
+) -> io::Result<()> {
+    platform::add_streams(fd, assoc_id, inbound_streams, outbound_streams)
+}
+
 /// Terminate both directions of a one-to-one SCTP socket.
 ///
 /// This is used to make cancellation and indeterminate security-transition
@@ -452,7 +590,7 @@ pub fn shutdown_both(fd: BorrowedFd<'_>) -> io::Result<()> {
     platform::shutdown_both(fd)
 }
 
-/// Select abortive close for a one-to-one SCTP socket using zero SO_LINGER.
+/// Select abortive close for a stream socket using zero `SO_LINGER`.
 /// The caller must then deregister and close its owned descriptor.
 pub fn set_abort_on_close(fd: BorrowedFd<'_>) -> io::Result<()> {
     platform::set_abort_on_close(fd)
@@ -486,12 +624,27 @@ pub const SCTP_PEER_ADDR_CHANGE_NOTIFICATION: u16 = platform::SCTP_PEER_ADDR_CHA
 /// SCTP shutdown notification type.
 pub const SCTP_SHUTDOWN_EVENT_NOTIFICATION: u16 = platform::SCTP_SHUTDOWN_EVENT_NOTIFICATION;
 
+/// SCTP partial-delivery event notification type.
+pub const SCTP_PARTIAL_DELIVERY_EVENT_NOTIFICATION: u16 =
+    platform::SCTP_PARTIAL_DELIVERY_EVENT_NOTIFICATION;
+
 /// SCTP authentication notification type.
 pub const SCTP_AUTHENTICATION_EVENT_NOTIFICATION: u16 =
     platform::SCTP_AUTHENTICATION_EVENT_NOTIFICATION;
 
 /// SCTP sender-dry notification type.
 pub const SCTP_SENDER_DRY_EVENT_NOTIFICATION: u16 = platform::SCTP_SENDER_DRY_EVENT_NOTIFICATION;
+
+/// SCTP stream-reset event notification type (RFC 6525 section 6.1.1).
+pub const SCTP_STREAM_RESET_EVENT_NOTIFICATION: u16 =
+    platform::SCTP_STREAM_RESET_EVENT_NOTIFICATION;
+
+/// SCTP association-reset event notification type (RFC 6525 section 6.1.2).
+pub const SCTP_ASSOC_RESET_EVENT_NOTIFICATION: u16 = platform::SCTP_ASSOC_RESET_EVENT_NOTIFICATION;
+
+/// SCTP stream-change event notification type (RFC 6525 section 6.1.3).
+pub const SCTP_STREAM_CHANGE_EVENT_NOTIFICATION: u16 =
+    platform::SCTP_STREAM_CHANGE_EVENT_NOTIFICATION;
 
 #[cfg(test)]
 mod tests {

@@ -4712,3 +4712,190 @@ async fn abort_and_await_does_not_release_an_already_buffered_application() {
         DiameterPeerRuntimeError::Closed
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn rfc6733_malformed_diameter_framing_emits_tcp_rst_while_normal_close_stays_graceful() {
+    let valid_frame = encode_message(&application_request());
+    let mut bad_version = valid_frame[..DIAMETER_HEADER_LEN].to_vec();
+    bad_version[0] = 2;
+    let mut below_header_len = valid_frame[..DIAMETER_HEADER_LEN].to_vec();
+    below_header_len[1..4].copy_from_slice(&16_u32.to_be_bytes()[1..4]);
+    let mut reserved_flag = valid_frame[..DIAMETER_HEADER_LEN].to_vec();
+    reserved_flag[1..4].copy_from_slice(&24_u32.to_be_bytes()[1..4]);
+    reserved_flag[4] |= 0x08;
+    let mut oversize_len = valid_frame[..DIAMETER_HEADER_LEN].to_vec();
+    oversize_len[1..4].copy_from_slice(&70_000_u32.to_be_bytes()[1..4]);
+
+    let malformed_headers = [bad_version, below_header_len, reserved_flag, oversize_len];
+
+    // 1. Sequential TLS/TCP connection: malformed framing must emit TCP RST (no close_notify, no FIN).
+    for malformed in &malformed_headers {
+        let (_material, mut client, mut raw_server) = negotiated_client_with_raw_server().await;
+        raw_server
+            .write_all(malformed)
+            .await
+            .expect("send malformed TLS Diameter header");
+        raw_server
+            .flush()
+            .await
+            .expect("flush malformed TLS Diameter header");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            client.receive_message(deadline).await,
+            Err(opc_diameter_transport::DiameterTlsError::InvalidFrame)
+        );
+        // Keep `client` alive across the peer read so RST cannot depend on caller drop timing.
+        let (mut raw_tcp, _) = raw_server.into_inner();
+        let mut probe = [0_u8; 32];
+        let peer_read = tokio::time::timeout(Duration::from_secs(2), raw_tcp.read(&mut probe))
+            .await
+            .expect("bounded peer reset observation");
+        let err =
+            peer_read.expect_err("compromised TLS/TCP stream must emit TCP RST, not FIN or alert");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        drop(client);
+    }
+
+    // 2. Concurrent DiameterPeerRuntime over TLS/TCP: malformed framing must emit TCP RST
+    // even while the caller still retains `DiameterPeerHandle`.
+    for malformed in &malformed_headers {
+        let (_material, client, mut raw_server) = negotiated_client_with_raw_server().await;
+        let runtime = client
+            .into_peer_runtime(runtime_config(10))
+            .expect("start client runtime");
+        let (retained_handle, mut incoming) = runtime.into_parts();
+        raw_server
+            .write_all(malformed)
+            .await
+            .expect("send malformed runtime TLS Diameter header");
+        raw_server
+            .flush()
+            .await
+            .expect("flush malformed runtime TLS Diameter header");
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), incoming.receive())
+                .await
+                .expect("bounded runtime receive")
+                .expect_err("malformed frame must terminate runtime"),
+            DiameterPeerRuntimeError::Transport(
+                opc_diameter_transport::DiameterTlsError::InvalidFrame
+            )
+        );
+        let (mut raw_tcp, _) = raw_server.into_inner();
+        let mut probe = [0_u8; 32];
+        let peer_read = tokio::time::timeout(Duration::from_secs(2), raw_tcp.read(&mut probe))
+            .await
+            .expect("bounded runtime peer reset observation");
+        let err = peer_read
+            .expect_err("compromised runtime TLS/TCP stream must emit TCP RST while handle lives");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        drop(retained_handle);
+    }
+
+    // 3. Cleartext in-band TCP prelude (both responder and initiator roles): malformed framing -> TCP RST.
+    let material = tls_material();
+    for malformed in &malformed_headers[..2] {
+        // 3a. Responder reading malformed CER
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let address = listener.local_addr().expect("listener addr");
+        let acceptor = DiameterTlsAcceptor::new(
+            material.server.clone(),
+            expected(CLIENT_ID),
+            DiameterTlsPolicy::default(),
+        );
+        let mut raw_client = TcpStream::connect(address)
+            .await
+            .expect("connect raw client");
+        let (server_tcp, _) = listener.accept().await.expect("accept raw client");
+        let responder = acceptor
+            .accept_inband(
+                server_tcp,
+                capabilities("server.example.test", true),
+                peer_policy(),
+            )
+            .expect("bind inband responder");
+        raw_client
+            .write_all(malformed)
+            .await
+            .expect("write malformed cleartext CER");
+        raw_client.flush().await.expect("flush malformed CER");
+        assert_eq!(
+            responder
+                .receive_capabilities_request(Instant::now() + Duration::from_secs(3))
+                .await
+                .expect_err("malformed cleartext CER must fail"),
+            opc_diameter_transport::DiameterTlsError::InvalidFrame
+        );
+        let mut probe = [0_u8; 16];
+        let err = tokio::time::timeout(Duration::from_secs(2), raw_client.read(&mut probe))
+            .await
+            .expect("bounded responder reset observation")
+            .expect_err("malformed cleartext CER must emit TCP RST");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+
+        // 3b. Initiator reading malformed CEA
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let address = listener.local_addr().expect("listener addr");
+        let connector = DiameterTlsConnector::new(
+            material.client.clone(),
+            expected(SERVER_ID),
+            DiameterTlsPolicy::default(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let server_accept = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.expect("accept inband initiator");
+            let _header = read_diameter_frame_header(&mut tcp).await;
+            tcp
+        });
+        let initiator = connector
+            .connect_inband(
+                address,
+                server_name(),
+                capabilities("client.example.test", true),
+                peer_policy(),
+                deadline,
+            )
+            .await
+            .expect("connect inband initiator");
+        let awaiting = initiator
+            .send_capabilities_request(0x9001, 0x9002, deadline)
+            .await
+            .expect("send valid cleartext CER");
+        let mut raw_server_tcp = server_accept.await.expect("join raw server");
+        raw_server_tcp
+            .write_all(malformed)
+            .await
+            .expect("write malformed cleartext CEA");
+        raw_server_tcp.flush().await.expect("flush malformed CEA");
+        assert_eq!(
+            awaiting
+                .receive_capabilities_answer_and_upgrade(deadline)
+                .await
+                .expect_err("malformed cleartext CEA must fail"),
+            opc_diameter_transport::DiameterTlsError::InvalidFrame
+        );
+        let mut probe = [0_u8; 16];
+        let err = tokio::time::timeout(Duration::from_secs(2), raw_server_tcp.read(&mut probe))
+            .await
+            .expect("bounded initiator reset observation")
+            .expect_err("malformed cleartext CEA must emit TCP RST");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    // 4. Positive control: normal sequential close remains graceful (EOF / FIN, never RST).
+    let (_material, client, raw_server) = negotiated_client_with_raw_server().await;
+    client.close().expect("graceful sequential close");
+    let (mut raw_tcp, _) = raw_server.into_inner();
+    let mut probe = [0_u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(2), raw_tcp.read(&mut probe))
+        .await
+        .expect("bounded graceful EOF observation")
+        .expect("graceful close must emit TCP FIN (EOF), not RST");
+    assert_eq!(n, 0);
+}

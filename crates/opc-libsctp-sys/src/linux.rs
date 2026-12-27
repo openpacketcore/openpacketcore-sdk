@@ -8,7 +8,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     AddressFamily, ConnectStatus, EventSubscriptions, InitMsg, PeerAddressParameters, Received,
-    RecvFlags, RecvInfo, RtoParameters, SendInfo, SocketStyle, MAX_SCTP_ADDRESSES,
+    RecvFlags, RecvInfo, RtoParameters, SendInfo, SocketStyle, StreamResetConfig,
+    StreamResetDirection, MAX_SCTP_ADDRESSES, MAX_SCTP_RESET_STREAMS,
 };
 
 // Linux UAPI values from include/uapi/linux/sctp.h. libc intentionally does
@@ -18,6 +19,11 @@ const SCTP_SOCKOPT_CONNECTX_OLD: libc::c_int = 107;
 const SCTP_GET_PEER_ADDRS: libc::c_int = 108;
 const SCTP_GET_LOCAL_ADDRS: libc::c_int = 109;
 const SCTP_SOCKOPT_CONNECTX: libc::c_int = 110;
+const SCTP_RECONFIG_SUPPORTED: libc::c_int = 117;
+const SCTP_ENABLE_STREAM_RESET: libc::c_int = 118;
+const SCTP_RESET_STREAMS: libc::c_int = 119;
+const SCTP_RESET_ASSOC: libc::c_int = 120;
+const SCTP_ADD_STREAMS: libc::c_int = 121;
 const SCTP_AUTH_CHUNK: libc::c_int = 21;
 const SCTP_HMAC_IDENT: libc::c_int = 22;
 const SCTP_AUTH_KEY: libc::c_int = 23;
@@ -58,8 +64,12 @@ const SCTP_NOTIFICATION_TYPE_BASE: u16 = 1 << 15;
 pub const SCTP_ASSOC_CHANGE_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 1;
 pub const SCTP_PEER_ADDR_CHANGE_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 2;
 pub const SCTP_SHUTDOWN_EVENT_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 5;
+pub const SCTP_PARTIAL_DELIVERY_EVENT_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 6;
 pub const SCTP_AUTHENTICATION_EVENT_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 8;
 pub const SCTP_SENDER_DRY_EVENT_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 9;
+pub const SCTP_STREAM_RESET_EVENT_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 10;
+pub const SCTP_ASSOC_RESET_EVENT_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 11;
+pub const SCTP_STREAM_CHANGE_EVENT_NOTIFICATION: u16 = SCTP_NOTIFICATION_TYPE_BASE + 12;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +98,22 @@ struct SctpAuthKeyId {
 struct SctpAssocValue {
     assoc_id: i32,
     value: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SctpResetStreamsHeader {
+    assoc_id: i32,
+    flags: u16,
+    number_streams: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SctpAddStreams {
+    assoc_id: i32,
+    inbound_streams: u16,
+    outbound_streams: u16,
 }
 
 #[repr(C)]
@@ -662,6 +688,122 @@ pub fn delete_auth_key(fd: BorrowedFd<'_>, assoc_id: i32, key_id: u16) -> io::Re
         libc::IPPROTO_SCTP,
         SCTP_AUTH_DELETE_KEY,
         &raw_auth_key_id(assoc_id, key_id),
+    )
+}
+
+pub fn set_reconfig_supported(fd: BorrowedFd<'_>, enabled: bool) -> io::Result<()> {
+    set_sockopt(
+        fd,
+        libc::IPPROTO_SCTP,
+        SCTP_RECONFIG_SUPPORTED,
+        &SctpAssocValue {
+            assoc_id: 0,
+            value: u32::from(enabled),
+        },
+    )
+}
+
+pub fn peer_reconfig_supported(fd: BorrowedFd<'_>, assoc_id: i32) -> io::Result<bool> {
+    let mut value = SctpAssocValue { assoc_id, value: 0 };
+    get_sockopt(fd, libc::IPPROTO_SCTP, SCTP_RECONFIG_SUPPORTED, &mut value)?;
+    Ok(value.value != 0)
+}
+
+pub fn set_stream_reset_config(
+    fd: BorrowedFd<'_>,
+    assoc_id: i32,
+    config: StreamResetConfig,
+) -> io::Result<()> {
+    set_sockopt(
+        fd,
+        libc::IPPROTO_SCTP,
+        SCTP_ENABLE_STREAM_RESET,
+        &SctpAssocValue {
+            assoc_id,
+            value: config.to_bits(),
+        },
+    )
+}
+
+pub fn stream_reset_config(fd: BorrowedFd<'_>, assoc_id: i32) -> io::Result<StreamResetConfig> {
+    let mut value = SctpAssocValue { assoc_id, value: 0 };
+    get_sockopt(fd, libc::IPPROTO_SCTP, SCTP_ENABLE_STREAM_RESET, &mut value)?;
+    StreamResetConfig::from_bits(value.value).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SCTP_ENABLE_STREAM_RESET readback flags",
+        )
+    })
+}
+
+pub fn reset_streams(
+    fd: BorrowedFd<'_>,
+    assoc_id: i32,
+    direction: StreamResetDirection,
+    streams: &[u16],
+) -> io::Result<()> {
+    let option = encode_reset_streams_option(assoc_id, direction, streams)?;
+    raw_setsockopt(fd, SCTP_RESET_STREAMS, &option).map(|_| ())
+}
+
+fn encode_reset_streams_option(
+    assoc_id: i32,
+    direction: StreamResetDirection,
+    streams: &[u16],
+) -> io::Result<Vec<u8>> {
+    if streams.len() > MAX_SCTP_RESET_STREAMS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCTP stream reset list exceeds MAX_SCTP_RESET_STREAMS",
+        ));
+    }
+    let number_streams = u16::try_from(streams.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCTP stream reset count exceeds u16",
+        )
+    })?;
+    let header = SctpResetStreamsHeader {
+        assoc_id,
+        flags: direction.to_flags(),
+        number_streams,
+    };
+    let mut option =
+        Vec::with_capacity(mem::size_of::<SctpResetStreamsHeader>() + 2 * streams.len());
+    option.extend_from_slice(&header.assoc_id.to_ne_bytes());
+    option.extend_from_slice(&header.flags.to_ne_bytes());
+    option.extend_from_slice(&header.number_streams.to_ne_bytes());
+    for stream in streams {
+        option.extend_from_slice(&stream.to_ne_bytes());
+    }
+    Ok(option)
+}
+
+pub fn reset_association(fd: BorrowedFd<'_>, assoc_id: i32) -> io::Result<()> {
+    set_sockopt(fd, libc::IPPROTO_SCTP, SCTP_RESET_ASSOC, &assoc_id)
+}
+
+pub fn add_streams(
+    fd: BorrowedFd<'_>,
+    assoc_id: i32,
+    inbound_streams: u16,
+    outbound_streams: u16,
+) -> io::Result<()> {
+    if inbound_streams == 0 && outbound_streams == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCTP_ADD_STREAMS requires at least one stream to add",
+        ));
+    }
+    set_sockopt(
+        fd,
+        libc::IPPROTO_SCTP,
+        SCTP_ADD_STREAMS,
+        &SctpAddStreams {
+            assoc_id,
+            inbound_streams,
+            outbound_streams,
+        },
     )
 }
 
@@ -2052,5 +2194,72 @@ mod tests {
         .unwrap();
         set_recv_rcvinfo(fd.as_fd(), true).unwrap();
         set_events(fd.as_fd(), EventSubscriptions::default()).unwrap();
+    }
+
+    #[test]
+    fn stream_reset_options_match_linux_uapi_and_enforce_bounds() {
+        assert_eq!(SCTP_RECONFIG_SUPPORTED, 117);
+        assert_eq!(SCTP_ENABLE_STREAM_RESET, 118);
+        assert_eq!(SCTP_RESET_STREAMS, 119);
+        assert_eq!(SCTP_RESET_ASSOC, 120);
+        assert_eq!(SCTP_ADD_STREAMS, 121);
+        assert_eq!(SCTP_PARTIAL_DELIVERY_EVENT_NOTIFICATION, 0x8006);
+        assert_eq!(SCTP_STREAM_RESET_EVENT_NOTIFICATION, 0x800a);
+        assert_eq!(SCTP_ASSOC_RESET_EVENT_NOTIFICATION, 0x800b);
+        assert_eq!(SCTP_STREAM_CHANGE_EVENT_NOTIFICATION, 0x800c);
+        assert_eq!(mem::size_of::<SctpResetStreamsHeader>(), 8);
+        assert_eq!(mem::size_of::<SctpAddStreams>(), 8);
+
+        for bits in 0_u32..=0x07 {
+            let decoded = StreamResetConfig::from_bits(bits).expect("valid 3-bit mask");
+            assert_eq!(decoded.to_bits(), bits);
+            assert_eq!(decoded.is_enabled(), bits != 0);
+        }
+        assert!(StreamResetConfig::from_bits(0x08).is_none());
+        assert!(StreamResetConfig::from_bits(u32::MAX).is_none());
+
+        let all_streams =
+            encode_reset_streams_option(42, StreamResetDirection::Both, &[]).expect("all streams");
+        assert_eq!(all_streams.len(), 8);
+        assert_eq!(&all_streams[0..4], &42_i32.to_ne_bytes());
+        assert_eq!(&all_streams[4..6], &0x03_u16.to_ne_bytes());
+        assert_eq!(&all_streams[6..8], &0_u16.to_ne_bytes());
+
+        let selected =
+            encode_reset_streams_option(7, StreamResetDirection::Outgoing, &[1, 15, u16::MAX - 1])
+                .expect("selected streams");
+        assert_eq!(selected.len(), 8 + 6);
+        assert_eq!(&selected[0..4], &7_i32.to_ne_bytes());
+        assert_eq!(&selected[4..6], &0x02_u16.to_ne_bytes());
+        assert_eq!(&selected[6..8], &3_u16.to_ne_bytes());
+        assert_eq!(&selected[8..10], &1_u16.to_ne_bytes());
+        assert_eq!(&selected[10..12], &15_u16.to_ne_bytes());
+        assert_eq!(&selected[12..14], &(u16::MAX - 1).to_ne_bytes());
+
+        let exact_bound = vec![3_u16; MAX_SCTP_RESET_STREAMS];
+        assert_eq!(
+            encode_reset_streams_option(0, StreamResetDirection::Incoming, &exact_bound)
+                .expect("exact bound")
+                .len(),
+            8 + 2 * MAX_SCTP_RESET_STREAMS
+        );
+        let overflow = vec![3_u16; MAX_SCTP_RESET_STREAMS + 1];
+        assert_eq!(
+            encode_reset_streams_option(0, StreamResetDirection::Incoming, &overflow)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Verify zero-add rejection before touching kernel SCTP protocol options,
+        // and verify `set_abort_on_close` succeeds on a standard Linux TCP socket.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        assert_eq!(
+            add_streams(tcp.as_fd(), 0, 0, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        set_abort_on_close(tcp.as_fd()).expect("zero SO_LINGER succeeds on TCP stream");
     }
 }

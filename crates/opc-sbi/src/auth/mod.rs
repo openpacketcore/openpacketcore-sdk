@@ -7,9 +7,15 @@
 //! `SbiAuthContext` is attached to the request for handlers and extractors.
 
 mod context;
+pub mod discovery;
 pub mod jwt;
 
 pub use context::{ErasedAuthContext, SbiAuthContext, SbiPeer};
+pub use discovery::{
+    oauth_authorization_server_metadata_url, oauth_metadata_url_with_suffix,
+    validate_oauth_issuer_url, verify_oauth_metadata_issuer, OAuthAuthorizationServerMetadata,
+    OAuthMetadataError, WELL_KNOWN_OAUTH_AUTHORIZATION_SERVER,
+};
 pub use jwt::{
     ClientTokenCache, Jwk, Jwks, JwksCache, JwksResolver, SbiJwtValidator, SbiTokenProfile,
     SvidClaims, TokenProvider,

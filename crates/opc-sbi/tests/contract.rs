@@ -461,3 +461,59 @@ fn message_priority_accepts_the_full_wire_domain() {
         }
     }
 }
+
+#[test]
+fn message_priority_orders_lower_numeric_values_higher_and_defaults_to_24() {
+    use opc_sbi::{cmp_message_priority, DEFAULT_MESSAGE_PRIORITY};
+    use std::cmp::Ordering;
+
+    assert_eq!(DEFAULT_MESSAGE_PRIORITY, 24);
+    assert_eq!(
+        SbiHeaders::default().effective_message_priority(),
+        DEFAULT_MESSAGE_PRIORITY
+    );
+
+    assert_eq!(cmp_message_priority(0, 24), Ordering::Greater);
+    assert_eq!(cmp_message_priority(24, 31), Ordering::Greater);
+    assert_eq!(cmp_message_priority(31, 0), Ordering::Less);
+    assert_eq!(cmp_message_priority(10, 10), Ordering::Equal);
+
+    for bad in ["+0", "+24", "-1", "32", "1x"] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HEADER_MESSAGE_PRIORITY, bad.parse().unwrap());
+        assert!(SbiHeaders::parse(&headers).is_err(), "must reject '{bad}'");
+    }
+}
+
+#[test]
+fn rfc8414_oauth_metadata_discovery_public_api_contract() {
+    use opc_sbi::auth::{
+        oauth_authorization_server_metadata_url, verify_oauth_metadata_issuer,
+        OAuthAuthorizationServerMetadata, OAuthMetadataError,
+    };
+
+    assert_eq!(
+        oauth_authorization_server_metadata_url("https://nrf.example.test").unwrap(),
+        "https://nrf.example.test/.well-known/oauth-authorization-server"
+    );
+    assert_eq!(
+        oauth_authorization_server_metadata_url("https://nrf.example.test:8443/tenant/core/")
+            .unwrap(),
+        "https://nrf.example.test:8443/.well-known/oauth-authorization-server/tenant/core"
+    );
+    assert_eq!(
+        oauth_authorization_server_metadata_url("http://nrf.example.test"),
+        Err(OAuthMetadataError::NonHttpsScheme)
+    );
+
+    let issuer = "https://nrf.example.test/tenant/core";
+    assert!(verify_oauth_metadata_issuer(issuer, issuer).is_ok());
+    assert_eq!(
+        verify_oauth_metadata_issuer(issuer, "https://nrf.example.test/tenant/core/"),
+        Err(OAuthMetadataError::IssuerMismatch)
+    );
+
+    let body = br#"{"issuer":"https://nrf.example.test/tenant/core","token_endpoint":"https://nrf.example.test/tenant/core/oauth2/token","jwks_uri":"https://nrf.example.test/tenant/core/jwks.json"}"#;
+    let metadata = OAuthAuthorizationServerMetadata::parse_and_validate(body, issuer).unwrap();
+    assert_eq!(metadata.issuer, issuer);
+}

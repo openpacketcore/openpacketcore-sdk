@@ -116,9 +116,12 @@ impl SbiServerBuilder {
 
     /// Terminate TLS with this rustls server configuration. Configure
     /// client-certificate verification in the rustls config itself if mTLS
-    /// peer identity is required.
+    /// peer identity is required; ALPN is pinned to HTTP/2 (`h2`) per
+    /// TS 29.500 §5.2.2.1 without mutating the caller's `Arc`.
     pub fn with_tls(mut self, config: Arc<rustls::ServerConfig>) -> Self {
-        self.tls_config = Some(config);
+        let mut config = (*config).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        self.tls_config = Some(Arc::new(config));
         self
     }
 
@@ -416,10 +419,15 @@ async fn auth_middleware(
         let peer = match req.extensions().get::<crate::auth::SbiPeer>().cloned() {
             Some(peer) => peer,
             None if state.production_mode => {
-                return Err(auth_failure_response(
-                    crate::auth::SbiAuthError::MissingPeerBinding,
-                    service,
-                ));
+                // RFC 6750 §3.1: when the request lacks Bearer credentials
+                // altogether (absent header or unsupported scheme), omit the
+                // `error` attribute from `WWW-Authenticate`.
+                let error = if bearer_token.is_none() {
+                    crate::auth::SbiAuthError::MissingBearerToken
+                } else {
+                    crate::auth::SbiAuthError::MissingPeerBinding
+                };
+                return Err(auth_failure_response(error, service));
             }
             None => crate::auth::SbiPeer {
                 spiffe: None,
@@ -588,7 +596,7 @@ fn problem_response(
     let body = serde_json::to_vec(details).unwrap_or_else(|_| b"{}".to_vec());
     let mut builder = Response::builder()
         .status(status)
-        .header("content-type", "application/problem+json");
+        .header("content-type", crate::problem::PROBLEM_JSON_CONTENT_TYPE);
     if let Some(value) = retry_after {
         builder = builder.header("retry-after", value);
     }
@@ -639,5 +647,72 @@ mod tests {
         assert!(service.matches("/nnrf-disc/v1"));
         assert!(service.matches("/nnrf-disc/v1/resource"));
         assert!(!service.matches("/nnrf-disc/v10/resource"));
+    }
+
+    #[tokio::test]
+    async fn production_auth_middleware_omits_error_when_bearer_credentials_are_absent() {
+        struct UnreachablePolicy;
+        #[async_trait::async_trait]
+        impl SbiAuth for UnreachablePolicy {
+            async fn authorize(
+                &self,
+                _: &crate::auth::SbiAuthRequest,
+            ) -> Result<crate::auth::SbiAuthContext, crate::auth::SbiAuthError> {
+                unreachable!("production missing-peer guard runs before policy")
+            }
+        }
+
+        let state = AuthState {
+            policy: Some(Arc::new(UnreachablePolicy)),
+            production_mode: true,
+            services: vec![AuthService {
+                api_uri: "https://nrf.example.test/nnrf-disc/v1".parse().unwrap(),
+                required_scopes: vec!["nnrf-disc".into()],
+            }],
+        };
+        let app = Router::new()
+            .route(
+                "/nnrf-disc/v1/nf-instances",
+                axum::routing::get(|| async { "ok" }),
+            )
+            .layer(middleware::from_fn_with_state(state, auth_middleware));
+
+        // 1. No Authorization header at all: RFC 6750 §3.1 requires omitting `error`.
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/nnrf-disc/v1/nf-instances")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth_resp.headers()[http::header::WWW_AUTHENTICATE],
+            "Bearer realm=\"https://nrf.example.test/nnrf-disc/v1\""
+        );
+        assert_eq!(
+            unauth_resp.headers()[http::header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+
+        // 2. Bearer token presented without mTLS peer binding: `error="invalid_token"` IS required.
+        let unverified_peer_resp = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/nnrf-disc/v1/nf-instances")
+                    .header(http::header::AUTHORIZATION, "Bearer valid.b64.token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unverified_peer_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unverified_peer_resp.headers()[http::header::WWW_AUTHENTICATE],
+            "Bearer realm=\"https://nrf.example.test/nnrf-disc/v1\", error=\"invalid_token\""
+        );
     }
 }

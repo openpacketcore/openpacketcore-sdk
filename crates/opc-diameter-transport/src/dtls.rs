@@ -89,7 +89,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 use crate::frame::{borrowed, decode_wire_frame, encoded_bytes, validate_wire_frame};
 use crate::frame_transport::{
     FrameTransportFuture, ProtectedFrameReceiver, ProtectedFrameSender,
-    ProtectedFrameTransportClose, ProtectedFrameTransportParts,
+    ProtectedFrameTransportClose, ProtectedFrameTransportParts, ReceivedProtectedFrame,
 };
 use crate::runtime::DiameterProtectedRuntimeParts;
 use crate::tls::{begin_generation, retirement_required};
@@ -1609,12 +1609,13 @@ impl DtlsSctpCipher {
 /// frame limit is rejected during policy construction.
 pub const MAX_DTLS_SCTP_MESSAGE_BYTES: usize = DiameterFrameLimits::RFC6083.max_message_len();
 
-/// Typed DTLS/SCTP protocol, cipher, frame, and age policy.
+/// Typed DTLS/SCTP protocol, cipher, frame, age, and coordinated-rekey policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DtlsSctpPolicy {
     allowed_ciphers: [bool; 6],
     frame_limits: DiameterFrameLimits,
     maximum_connection_age: Duration,
+    allow_rekey: bool,
 }
 
 impl DtlsSctpPolicy {
@@ -1635,6 +1636,7 @@ impl DtlsSctpPolicy {
             allowed_ciphers: [true, true, true, false, false, false],
             frame_limits,
             maximum_connection_age: Duration::from_secs(60 * 60),
+            allow_rekey: false,
         })
     }
 
@@ -1676,6 +1678,20 @@ impl DtlsSctpPolicy {
         Ok(self)
     }
 
+    /// Permit explicit coordinated RFC 6083 section 4.6 rekeying via
+    /// [`DiameterDtlsSctpConnection::rekey`].
+    #[must_use]
+    pub const fn with_rekey(mut self) -> Self {
+        self.allow_rekey = true;
+        self
+    }
+
+    /// Whether explicit coordinated RFC 6083 rekeying is enabled by local policy.
+    #[must_use]
+    pub const fn allows_rekey(self) -> bool {
+        self.allow_rekey
+    }
+
     /// Diameter frame bounds used by the association.
     pub const fn frame_limits(self) -> DiameterFrameLimits {
         self.frame_limits
@@ -1710,7 +1726,7 @@ impl DtlsSctpPolicy {
             .map(|group| group.name())
             .filter(|group| !group.is_ffdhe() || allow_ffdhe)
             .collect();
-        let config = dimpl::Config::builder()
+        let mut config = dimpl::Config::builder()
             // Bind this transport to the audited RustCrypto implementation.
             // `dimpl` also supports a process-global default provider, but an
             // unrelated dependency must not be able to replace the provider
@@ -1728,6 +1744,11 @@ impl DtlsSctpPolicy {
             .kx_groups(&groups)
             .build()
             .map_err(|_| DiameterTlsError::MaterialNotAdmitted)?;
+        if self.allow_rekey {
+            config = config
+                .with_rfc6083_rekey()
+                .map_err(|_| DiameterTlsError::MaterialNotAdmitted)?;
+        }
         Ok(Arc::new(config))
     }
 }
@@ -1738,6 +1759,7 @@ impl Default for DtlsSctpPolicy {
             allowed_ciphers: [true, true, true, false, false, false],
             frame_limits: DiameterFrameLimits::RFC6083,
             maximum_connection_age: Duration::from_secs(60 * 60),
+            allow_rekey: false,
         }
     }
 }
@@ -1758,6 +1780,8 @@ pub struct DiameterDtlsSctpEvidence {
     local_certificate_expires_at: Timestamp,
     peer_certificate_expires_at: Timestamp,
     protection: PeerProtectionEvidence,
+    record_epoch: u16,
+    allow_rekey: bool,
 }
 
 impl DiameterDtlsSctpEvidence {
@@ -1795,6 +1819,19 @@ impl DiameterDtlsSctpEvidence {
     pub const fn protection(&self) -> PeerProtectionEvidence {
         self.protection
     }
+
+    /// Current completed DTLS record epoch (`1` after initial handshake,
+    /// incremented on each completed [`DiameterDtlsSctpConnection::rekey`]).
+    #[must_use]
+    pub const fn record_epoch(&self) -> u16 {
+        self.record_epoch
+    }
+
+    /// Whether explicit coordinated RFC 6083 rekeying is enabled by local policy.
+    #[must_use]
+    pub const fn allows_rekey(&self) -> bool {
+        self.allow_rekey
+    }
 }
 
 impl fmt::Debug for DiameterDtlsSctpEvidence {
@@ -1814,6 +1851,8 @@ impl fmt::Debug for DiameterDtlsSctpEvidence {
                 &self.peer_certificate_expires_at,
             )
             .field("protection", &self.protection)
+            .field("record_epoch", &self.record_epoch)
+            .field("allow_rekey", &self.allow_rekey)
             .finish()
     }
 }
@@ -2409,13 +2448,8 @@ async fn run_handshake(
     io: &mut Box<dyn SctpMessageIo>,
     validation: &HandshakeValidation,
     deadline: Instant,
-) -> Result<(DtlsSctpVersion, DtlsSctpCipher, Timestamp), DiameterTlsError> {
-    let completed = run_transport_handshake(engine, io, validation, deadline).await?;
-    Ok((
-        completed.version,
-        completed.cipher,
-        completed.peer_expires_at,
-    ))
+) -> Result<CompletedHandshake, DiameterTlsError> {
+    run_transport_handshake(engine, io, validation, deadline).await
 }
 
 struct CompletedHandshake {
@@ -3069,6 +3103,7 @@ impl DiameterDtlsSctpConnector {
             generation,
             pending,
             self.expected_peer.clone(),
+            validation,
             DiameterConnectionRole::Connector,
             self.policy,
             established,
@@ -3265,6 +3300,7 @@ impl DiameterDtlsSctpAcceptor {
             generation,
             pending,
             self.expected_peer.clone(),
+            validation,
             DiameterConnectionRole::Acceptor,
             self.policy,
             established,
@@ -3502,11 +3538,18 @@ fn finish_association(
     generation: PeerSessionGeneration,
     pending: PeerProtectionPending,
     expected_peer: ExpectedPeerIdentity,
+    validation: HandshakeValidation,
     role: DiameterConnectionRole,
     policy: DtlsSctpPolicy,
-    established: (DtlsSctpVersion, DtlsSctpCipher, Timestamp),
+    established: CompletedHandshake,
 ) -> Result<DiameterDtlsSctpConnection, DiameterTlsError> {
-    let (version, cipher, peer_expires_at) = established;
+    let CompletedHandshake {
+        version,
+        cipher,
+        peer_expires_at,
+        state: completed_state,
+        buffer: completed_buffer,
+    } = established;
     let transition = session
         .attest_mutually_authenticated_protection(&pending, PeerProtectionMechanism::DtlsSctp)
         .map_err(|_| DiameterTlsError::PeerBinding)?;
@@ -3549,24 +3592,24 @@ fn finish_association(
             local_certificate_expires_at: admission.certificate_chain_expires_at(),
             peer_certificate_expires_at: peer_expires_at,
             protection,
+            record_epoch: 1,
+            allow_rekey: policy.allows_rekey(),
         },
         expected_peer,
+        validation,
         frame_limits: policy.frame_limits(),
         material_status,
         hard_deadline,
         retired,
         _retirement_task: retirement_task,
-        // The association is established; the steady-state pump must accept
-        // engine plaintext immediately. The pre-handshake cleartext guard ran
-        // with the handshake's own state.
+        // Retain any epoch-1 application records that overtook ChangeCipherSpec
+        // or Finished (RFC 6083 section 4.7) and were released only after
+        // Finished authentication completed.
         pump_state: PumpState {
             connected: true,
-            streams: rfc6083::streams::RecordStreams::diameter(
-                MAX_DTLS_SCTP_RECEIVE_QUEUE_MESSAGES,
-            ),
-            ..PumpState::default()
+            ..completed_state
         },
-        poll_buffer: vec![0_u8; ENGINE_POLL_BUFFER],
+        poll_buffer: completed_buffer,
         closed: false,
     })
 }
@@ -3643,6 +3686,7 @@ struct DtlsRuntimeReceive {
 
 struct DtlsRuntimeSendCommand {
     wire: Bytes,
+    stream_id: u16,
     limits: DiameterFrameLimits,
     deadline: Instant,
     result: oneshot::Sender<Result<(), DiameterTlsError>>,
@@ -3652,7 +3696,7 @@ struct DtlsRuntimeReceiveCommand {
     limits: DiameterFrameLimits,
     _completion_timeout: Duration,
     deadline: Instant,
-    result: oneshot::Sender<Result<Bytes, DiameterTlsError>>,
+    result: oneshot::Sender<Result<ReceivedProtectedFrame, DiameterTlsError>>,
 }
 
 impl ProtectedFrameSender for DtlsRuntimeSend {
@@ -3662,12 +3706,27 @@ impl ProtectedFrameSender for DtlsRuntimeSend {
         limits: DiameterFrameLimits,
         deadline: Instant,
     ) -> FrameTransportFuture<'a, ()> {
+        self.send_frame_on_stream(wire, None, limits, deadline)
+    }
+
+    fn send_frame_on_stream<'a>(
+        &'a mut self,
+        wire: &'a [u8],
+        stream_id: Option<u16>,
+        limits: DiameterFrameLimits,
+        deadline: Instant,
+    ) -> FrameTransportFuture<'a, ()> {
         Box::pin(async move {
             validate_wire_frame(wire, limits)?;
+            let stream_id = stream_id.unwrap_or(DIAMETER_DTLS_SCTP_STREAM);
+            if stream_id == u16::MAX {
+                return Err(DiameterTlsError::Transport);
+            }
             let (result, response) = oneshot::channel();
             self.commands
                 .try_send(DtlsRuntimeSendCommand {
                     wire: Bytes::copy_from_slice(wire),
+                    stream_id,
                     limits,
                     deadline,
                     result,
@@ -3685,6 +3744,20 @@ impl ProtectedFrameReceiver for DtlsRuntimeReceive {
         completion_timeout: Duration,
         hard_deadline: Instant,
     ) -> FrameTransportFuture<'_, Bytes> {
+        Box::pin(async move {
+            Ok(self
+                .receive_frame_with_metadata(limits, completion_timeout, hard_deadline)
+                .await?
+                .wire)
+        })
+    }
+
+    fn receive_frame_with_metadata(
+        &mut self,
+        limits: DiameterFrameLimits,
+        completion_timeout: Duration,
+        hard_deadline: Instant,
+    ) -> FrameTransportFuture<'_, ReceivedProtectedFrame> {
         Box::pin(async move {
             let (result, response) = oneshot::channel();
             self.commands
@@ -3717,6 +3790,7 @@ struct DtlsRuntimeGuards {
     _actor: DtlsRuntimeActorGuard,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_dtls_runtime_actor(
     mut engine: dimpl::Dtls,
     mut io: Box<dyn SctpMessageIo>,
@@ -3724,13 +3798,9 @@ async fn run_dtls_runtime_actor(
     mut sends: mpsc::Receiver<DtlsRuntimeSendCommand>,
     mut receives: mpsc::Receiver<DtlsRuntimeReceiveCommand>,
     max_buffered_frames: usize,
+    mut state: PumpState,
+    mut buffer: Vec<u8>,
 ) {
-    let mut state = PumpState {
-        connected: true,
-        streams: rfc6083::streams::RecordStreams::diameter(max_buffered_frames),
-        ..PumpState::default()
-    };
-    let mut buffer = vec![0_u8; ENGINE_POLL_BUFFER];
     let mut pending_receive: Option<DtlsRuntimeReceiveCommand> = None;
     let outcome: Result<(), DiameterTlsError> = async {
         loop {
@@ -3768,12 +3838,18 @@ async fn run_dtls_runtime_actor(
             }
             if !state.inbound.is_empty() {
                 if let Some(request) = pending_receive.take() {
-                    let wire = state
+                    let received = state
                         .inbound
                         .pop_front()
-                        .ok_or(DiameterTlsError::Transport)?
-                        .payload;
-                    let result = validate_wire_frame(&wire, request.limits).map(|()| wire);
+                        .ok_or(DiameterTlsError::Transport)?;
+                    let wire = received.payload;
+                    let sctp_stream_id = Some(received.stream_id);
+                    let result = validate_wire_frame(&wire, request.limits).map(|()| {
+                        ReceivedProtectedFrame {
+                            wire,
+                            sctp_stream_id,
+                        }
+                    });
                     let failed = result.is_err();
                     if failed {
                         close.abort();
@@ -3857,7 +3933,7 @@ async fn run_dtls_runtime_actor(
                         &mut buffer,
                         command.limits,
                         &command.wire,
-                        0,
+                        command.stream_id,
                         command.deadline,
                     ).await;
                     let failed = result.is_err();
@@ -3919,6 +3995,7 @@ pub struct DiameterDtlsSctpConnection {
     generation: PeerSessionGeneration,
     evidence: DiameterDtlsSctpEvidence,
     expected_peer: ExpectedPeerIdentity,
+    validation: HandshakeValidation,
     frame_limits: DiameterFrameLimits,
     material_status: TlsMaterialStatusReceiver,
     hard_deadline: Instant,
@@ -4010,7 +4087,7 @@ impl DiameterDtlsSctpConnection {
         let generation = self.generation;
         let frame_limits = self.frame_limits;
         let expected_identity = self.expected_peer.diameter_identity().clone();
-        let (message, mut operation) = self.read_protected_message(deadline).await?;
+        let ((message, _stream_id), mut operation) = self.read_protected_message(deadline).await?;
         operation
             .session
             .admit_message(generation, PeerMessageDirection::Inbound, &message.header)
@@ -4106,7 +4183,7 @@ impl DiameterDtlsSctpConnection {
         let generation = self.generation;
         let frame_limits = self.frame_limits;
         let expected_identity = self.expected_peer.diameter_identity().clone();
-        let (message, mut operation) = self.read_protected_message(deadline).await?;
+        let ((message, _stream_id), mut operation) = self.read_protected_message(deadline).await?;
         operation
             .session
             .admit_message(generation, PeerMessageDirection::Inbound, &message.header)
@@ -4209,9 +4286,19 @@ impl DiameterDtlsSctpConnection {
         &mut self,
         deadline: Instant,
     ) -> Result<(OwnedMessage, PeerCommandAdmission), DiameterTlsError> {
+        let (message, _stream_id, admission) = self.receive_message_with_stream(deadline).await?;
+        Ok((message, admission))
+    }
+
+    /// Read one bounded post-negotiation application message together with its
+    /// authenticated inbound SCTP stream identifier (RFC 6733 section 2.1.1).
+    pub async fn receive_message_with_stream(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(OwnedMessage, u16, PeerCommandAdmission), DiameterTlsError> {
         self.ensure_active()?;
         let generation = self.generation;
-        let (message, mut operation) = self.read_protected_message(deadline).await?;
+        let ((message, stream_id), mut operation) = self.read_protected_message(deadline).await?;
         if PeerCommandClass::from_header(&message.header) != PeerCommandClass::Application {
             return Err(DiameterTlsError::CommandNotAdmitted);
         }
@@ -4224,7 +4311,146 @@ impl DiameterDtlsSctpConnection {
             Err(_) => return Err(DiameterTlsError::CommandNotAdmitted),
         };
         operation.disarm();
-        Ok((message, admission))
+        Ok((message, stream_id, admission))
+    }
+
+    /// Perform an explicitly coordinated RFC 6083 sections 4.6–4.8 mutually
+    /// authenticated DTLS 1.2 rekey on the existing SCTP association.
+    ///
+    /// Both peers must have opted in via [`DtlsSctpPolicy::with_rekey`] and
+    /// invoke `rekey`: the connector emits `ClientHello` bound via RFC 5746 to
+    /// the prior `Finished` values while the acceptor awaits it. In-flight
+    /// authenticated application messages and their exact SCTP stream IDs
+    /// survive across the epoch transition while new SCTP-AUTH exporter keys
+    /// are installed, drained, activated, and retired per RFC 6083 sections
+    /// 4.7–4.8. Any failure or cancellation closes the association and poisons
+    /// the generation.
+    pub async fn rekey(&mut self, deadline: Instant) -> Result<(), DiameterTlsError> {
+        self.ensure_active()?;
+        if !self.evidence.allows_rekey() {
+            poison_association(
+                &mut self.session,
+                self.generation,
+                &mut self.closed,
+                &*self.close,
+            );
+            return Err(DiameterTlsError::ProtectionPolicyMismatch);
+        }
+        if Instant::now() >= deadline {
+            poison_association(
+                &mut self.session,
+                self.generation,
+                &mut self.closed,
+                &*self.close,
+            );
+            return Err(DiameterTlsError::DeadlineExceeded);
+        }
+        if self.pump_state.peer_closed {
+            poison_association(
+                &mut self.session,
+                self.generation,
+                &mut self.closed,
+                &*self.close,
+            );
+            return Err(DiameterTlsError::PeerClosed);
+        }
+        let effective_deadline = deadline.min(self.hard_deadline);
+        let Self {
+            engine,
+            io,
+            session,
+            generation,
+            evidence,
+            validation,
+            material_status,
+            hard_deadline,
+            retired,
+            closed,
+            close,
+            pump_state,
+            poll_buffer,
+            ..
+        } = self;
+        let mut operation = AssociationOperationGuard::new(session, *generation, closed, &**close);
+        let mut state = std::mem::take(pump_state);
+        state.connected = false;
+        state.peer_certificate_expires_at = None;
+        let buffer = std::mem::take(poll_buffer);
+
+        let completed = match async {
+            engine
+                .begin_rfc6083_rekey()
+                .map_err(|_| DiameterTlsError::TlsHandshake)?;
+            match tokio::time::timeout_at(
+                effective_deadline,
+                run_transport_handshake_with_state(
+                    engine,
+                    io,
+                    validation,
+                    effective_deadline,
+                    state,
+                    buffer,
+                ),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(DiameterTlsError::DeadlineExceeded),
+            }
+        }
+        .await
+        {
+            Ok(completed) => completed,
+            Err(error) => {
+                return Err(
+                    if retirement_required(
+                        material_status,
+                        evidence.material_epoch(),
+                        *hard_deadline,
+                        retired,
+                    ) {
+                        retired.store(true, Ordering::Release);
+                        DiameterTlsError::Retired
+                    } else {
+                        error
+                    },
+                );
+            }
+        };
+
+        if completed.version != evidence.version() || completed.cipher != evidence.cipher() {
+            return Err(DiameterTlsError::ProtocolRejected);
+        }
+        if retirement_required(
+            material_status,
+            evidence.material_epoch(),
+            *hard_deadline,
+            retired,
+        ) {
+            retired.store(true, Ordering::Release);
+            return Err(DiameterTlsError::Retired);
+        }
+        let next_epoch = evidence
+            .record_epoch
+            .checked_add(1)
+            .ok_or(DiameterTlsError::TlsHandshake)?;
+        let now = Instant::now();
+        let shortened_deadline =
+            (*hard_deadline).min(wall_expiry_deadline(completed.peer_expires_at, now));
+        if now >= shortened_deadline {
+            retired.store(true, Ordering::Release);
+            return Err(DiameterTlsError::Retired);
+        }
+        *hard_deadline = shortened_deadline;
+        evidence.record_epoch = next_epoch;
+        evidence.peer_certificate_expires_at = completed.peer_expires_at;
+        *pump_state = PumpState {
+            connected: true,
+            ..completed.state
+        };
+        *poll_buffer = completed.buffer;
+        operation.disarm();
+        Ok(())
     }
 
     pub(crate) fn into_runtime_parts(
@@ -4240,21 +4466,31 @@ impl DiameterDtlsSctpConnection {
             generation,
             evidence,
             expected_peer,
+            validation: _,
             frame_limits,
             material_status,
             hard_deadline,
             retired,
             _retirement_task,
-            pump_state,
+            mut pump_state,
             poll_buffer,
             closed,
         } = self;
-        if closed || !pump_state.inbound.is_empty() || !pump_state.outbound.is_empty() {
+        if closed
+            || !pump_state.outbound.is_empty()
+            || pump_state.inbound.len() > max_buffered_frames
+        {
             close.close();
             return Err(DiameterTlsError::Transport);
         }
-        drop(pump_state);
-        drop(poll_buffer);
+        pump_state.streams = match pump_state.streams.with_capacity(max_buffered_frames) {
+            Ok(streams) => streams,
+            Err(error) => {
+                close.close();
+                return Err(error);
+            }
+        };
+        pump_state.connected = true;
         let (send_tx, send_rx) = mpsc::channel(1);
         let (receive_tx, receive_rx) = mpsc::channel(1);
         let actor_close = Arc::clone(&close);
@@ -4265,6 +4501,8 @@ impl DiameterDtlsSctpConnection {
             send_rx,
             receive_rx,
             max_buffered_frames,
+            pump_state,
+            poll_buffer,
         ));
         let transport_close: Arc<dyn ProtectedFrameTransportClose> = Arc::new(DtlsRuntimeClose {
             close: Arc::clone(&close),
@@ -4416,7 +4654,7 @@ impl DiameterDtlsSctpConnection {
     async fn read_protected_message(
         &mut self,
         deadline: Instant,
-    ) -> Result<(OwnedMessage, AssociationOperationGuard<'_>), DiameterTlsError> {
+    ) -> Result<((OwnedMessage, u16), AssociationOperationGuard<'_>), DiameterTlsError> {
         self.ensure_active()?;
         let Self {
             engine,
@@ -4623,18 +4861,19 @@ async fn read_wire_frame_via(
     poll_buffer: &mut Vec<u8>,
     frame_limits: DiameterFrameLimits,
     deadline: Instant,
-) -> Result<OwnedMessage, DiameterTlsError> {
+) -> Result<(OwnedMessage, u16), DiameterTlsError> {
     tokio::time::timeout_at(
         deadline,
         pump_until_inbound(engine, io, pump_state, poll_buffer, deadline),
     )
     .await
     .map_err(|_| DiameterTlsError::DeadlineExceeded)??;
-    let wire = pump_state
+    let received = pump_state
         .inbound
         .pop_front()
         .ok_or(DiameterTlsError::Transport)?;
-    decode_wire_frame(wire.payload, frame_limits)
+    let message = decode_wire_frame(received.payload, frame_limits)?;
+    Ok((message, received.stream_id))
 }
 
 impl fmt::Debug for DiameterDtlsSctpConnection {

@@ -1899,3 +1899,45 @@ continues at its corrected nesting. Interim support predated this audit.
 Service-Information remains absent when no supported service fields are
 provided, as permitted by the ACR grammar. Other service-specific containers,
 charging policy and CDF delivery remain outside this bounded codec profile.
+
+## DOIC overload engine, DRMP priority queue, redirect cache, TWAN-Identifier, and RFC 7542 NAI (#1358, #1356, #1360)
+
+- **RFC 7683 DOIC overload state & RFC 7944 DRMP priority queue (`overload`)**:
+  `DoicOverloadTracker` implements bounded sans-IO Reacting-Node Overload
+  Control State (OCS) tracking keyed by `(Application-Id, OcReportType,
+  Origin-Host | Origin-Realm)` (`RFC 7683 §§4.3, 5.1, 5.2, 6, 7`). Stale or
+  duplicate `OC-Sequence-Number` values (`seq <= active_seq`) are ignored,
+  `OC-Validity-Duration == 0` immediately terminates active overload while
+  retaining a monotonic sequence fence against reordered in-flight answers,
+  absent `OC-Validity-Duration` defaults to `30` seconds (capped at `86,400`),
+  and `OC-Reduction-Percentage` (`0..=100`) drives deterministic uniform or
+  `DRMP`-priority-aware `loss` abatement. `DrmpPriorityQueue` and
+  `extract_drmp_priority` implement RFC 7944 §§8–9 (`DRMP` AVP Code `301`,
+  `PRIORITY_0` highest through `PRIORITY_15` lowest, defaulting to
+  `PRIORITY_10` when absent) with bounded capacity and strict per-priority FIFO
+  ordering. (Note: RFC 8583 defines separate informational `Load` AVPs, already
+  modeled in `apps::swm::SwmLoad`.)
+- **RFC 6733 redirect cache (`routing`)**: `RedirectCache` ingests correlated
+  `DIAMETER_REDIRECT_INDICATION` (`3006`, `'E'` bit set per RFC 6733 §§6.1.8,
+  6.12–6.14, 7.1.3) answers, returns immediate targets without caching for
+  `DONT_CACHE` (`0`, or omitted `Redirect-Host-Usage`), requires positive
+  `Redirect-Max-Cache-Time` (`> 0`) for cacheable scopes (`ALL_SESSION`,
+  `ALL_USER`, `REALM_AND_APPLICATION`, `ALL_REALM`, `ALL_APPLICATION`,
+  `ALL_HOST`), resolves lookups in exact RFC 6733 §6.13 precedence order with
+  monotonic TTL pruning and bounded soonest-expiry eviction, and filters
+  self/agent/`Route-Record` loop targets (RFC 6733 §6.1.7 / §6.1.8).
+- **3GPP `TWAN-Identifier` & SWm WLAN location bounds (`avp::twan`, `apps::swm`)**:
+  On SWm (`TS 29.273 §5.2.3.22` & `§5.2.3.24`; note `§5.2.3.8` is `AMBR`),
+  `SwmWlanSsid` enforces `1..=32` UTF-8 octets and `SwmBasicServiceSetIdentifier`
+  enforces 17-octet canonical MAC `UTF8String` encoding (`TS 32.299 §7.2.30A`).
+  For Gi/SGi, Gx, and Rf (`TS 29.061 §16.4.7.2`, `TS 29.274 §8.100`),
+  `avp::twan::TwanIdentifierAvp` (`AVP 29`, Vendor `10415`) enforces `1..=32`
+  SSID octets, exact 6-octet binary BSSID framing when `BSSIDI` is set, mutual
+  exclusion of `PLMNI` and `OPNAI`, BCD PLMN validation, and redacted diagnostics.
+- **RFC 6733 `User-Name` & RFC 7542 NAI validation (`avp::nai`)**: RFC 7542
+  obsoletes RFC 4282's §2.4 stringprep/SASLprep rules and forbids AAA
+  intermediaries from rewriting `User-Name` bytes (`RFC 7542 §§1.4, 2.4, 2.6, 3`).
+  `UserNameAvp`, `NaiView`, and `Rfc7542Nai` reject invalid UTF-8 and
+  NUL/C0/DEL/C1 control characters, validate the formal RFC 7542 §§2.1–2.2 and
+  §3.3.1 NAI grammar, and preserve exact received UTF-8 bytes in redacted
+  zeroize-on-drop storage.

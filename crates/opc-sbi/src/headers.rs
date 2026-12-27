@@ -21,6 +21,22 @@ use crate::redact::SensitivePresence;
 /// This crate restricts the value to the 0–31 range; values outside it are
 /// rejected at parse time.
 pub const HEADER_MESSAGE_PRIORITY: &str = "3gpp-sbi-message-priority";
+/// Default SBI message priority when `3gpp-Sbi-Message-Priority` is omitted
+/// (3GPP TS 29.500 §5.2.3.2.2 / §6.8.4: range `0..=31`, `0` highest, `24` default).
+pub const DEFAULT_MESSAGE_PRIORITY: u8 = 24;
+
+/// Compare two 3GPP SBI message priority values (`0..=31`) by scheduling
+/// importance (TS 29.500 §5.2.3.2.2: lower numeric values have higher priority,
+/// so `0` outranks `24`, and `24` outranks `31`).
+pub const fn cmp_message_priority(lhs: u8, rhs: u8) -> std::cmp::Ordering {
+    if lhs < rhs {
+        std::cmp::Ordering::Greater
+    } else if lhs > rhs {
+        std::cmp::Ordering::Less
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
 /// `3gpp-Sbi-Correlation-Info` (TS 29.500): opaque correlation data used to
 /// associate related SBI messages across NFs. Treated as sensitive and
 /// redacted from `Debug` output because it can carry subscriber correlation.
@@ -422,6 +438,12 @@ impl SbiHeaders {
 
         Ok(headers)
     }
+
+    /// Return the effective TS 29.500 SBI message priority (`0..=31`),
+    /// falling back to [`DEFAULT_MESSAGE_PRIORITY`] (`24`) when absent.
+    pub fn effective_message_priority(&self) -> u8 {
+        self.message_priority.unwrap_or(DEFAULT_MESSAGE_PRIORITY)
+    }
 }
 
 impl fmt::Debug for SbiHeaders {
@@ -500,6 +522,12 @@ fn to_str<'a>(header: &'static str, value: &'a HeaderValue) -> Result<&'a str, H
 
 fn parse_message_priority(value: &str) -> Result<u8, HeaderParseError> {
     let raw = trim_non_empty(HEADER_MESSAGE_PRIORITY, value)?;
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(HeaderParseError::InvalidValue {
+            header: HEADER_MESSAGE_PRIORITY,
+            reason: "priority must be an unsigned decimal integer between 0 and 31".into(),
+        });
+    }
     let priority = raw
         .parse::<u8>()
         .map_err(|_| HeaderParseError::InvalidValue {
@@ -796,5 +824,20 @@ mod tests {
         // Non-b64token characters are rejected.
         let err = validate_b64token("abc,def").unwrap_err();
         assert!(matches!(err, HeaderParseError::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn message_priority_rejects_signed_or_non_digit_inputs_and_preserves_range() {
+        for valid in 0u8..=31 {
+            assert_eq!(parse_message_priority(&valid.to_string()), Ok(valid));
+        }
+        for invalid in [
+            "+0", "+5", "+24", "+31", "-1", "-0", "32", "255", "1a", " 5", "5 ", "",
+        ] {
+            assert!(
+                parse_message_priority(invalid).is_err(),
+                "must reject invalid priority '{invalid}'"
+            );
+        }
     }
 }

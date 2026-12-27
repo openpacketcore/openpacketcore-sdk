@@ -76,10 +76,15 @@ impl CircuitBreaker {
         match self.state {
             CircuitState::Closed => true,
             CircuitState::Open(opened_at) => {
-                if now.duration_since(opened_at) >= self.cooldown {
+                if now.saturating_duration_since(opened_at) >= self.cooldown {
                     self.state = CircuitState::HalfOpen;
-                    self.active_probes = 0;
-                    true
+                    if self.max_probes > 0 {
+                        self.active_probes = 1;
+                        true
+                    } else {
+                        self.active_probes = 0;
+                        false
+                    }
                 } else {
                     false
                 }
@@ -190,5 +195,42 @@ impl CircuitBreakers {
                 )))
             })
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_open_admits_at_most_max_probes_and_handles_out_of_order_instants() {
+        let t0 = Instant::now();
+        let t_open = t0 + Duration::from_secs(10);
+        let mut cb = CircuitBreaker::new(2, Duration::from_secs(5), 1);
+
+        assert!(cb.allow_request(t0));
+        cb.record_failure("peer-a", "nnrf-disc", t0);
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        cb.record_failure("peer-a", "nnrf-disc", t_open);
+        assert_eq!(cb.state(), CircuitState::Open(t_open));
+
+        // Out-of-order timestamp before `opened_at` must not panic and must reject.
+        assert!(!cb.allow_request(t0));
+
+        // Cooldown elapsed: admits the single configured probe (max_probes = 1),
+        // and rejects a concurrent second probe while HalfOpen.
+        let t_after_cooldown = t_open + Duration::from_secs(5);
+        assert!(cb.allow_request(t_after_cooldown));
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(
+            !cb.allow_request(t_after_cooldown),
+            "second concurrent probe must be rejected when max_probes = 1"
+        );
+
+        // Success closes the breaker and resets consecutive failures.
+        cb.record_success("peer-a", "nnrf-disc");
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.allow_request(t_after_cooldown));
     }
 }

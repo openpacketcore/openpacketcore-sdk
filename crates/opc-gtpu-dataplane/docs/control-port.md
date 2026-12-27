@@ -71,7 +71,11 @@ existing eBPF attachment with concrete IPv4 and/or IPv6 endpoints. Repeated
 opens share one backend-owned socket per family; IPv6 sockets are `V6ONLY`.
 A dual-stack port alternates nonempty shared queues, preserving the bounded
 turns for the IPv4 hand-off queues. All families share the attachment generation
-and are revoked together. Mock and unsupported backends return
+and are revoked together. `MockGtpuDataplaneBackend` exposes a deterministic
+in-memory control queue per managed `UDP/2152` attachment (supporting single
+or dual-stack concrete and wildcard IPv4/IPv6 binds via
+`enqueue_control_datagram` and `take_sent_control_datagrams` without opening
+host sockets). Unattached backends and `UnsupportedGtpuDataplaneBackend` return
 `UnsupportedFeature { feature: "gtpu_control_port" }`.
 
 
@@ -140,7 +144,8 @@ retried. An external listener produces a bind
 error; no reuse-port distribution is enabled.
 
 The port grants no tunnel installation, selector provenance, peer admission,
-or forwarding authority. Mock backends have no network queue. End Marker
+or forwarding authority. Mock backends use a deterministic in-memory queue
+with no OS socket. End Marker
 ordering remains tied to an admitted tunnel's retirement procedure; this
 control port does not authorize handover or create a new tunnel send path.
 Existing forwarding capabilities and checksum-offload control pass-through
@@ -596,9 +601,10 @@ namespace and on the device of the attachment. A socket counts when UDP input
 will accept it for a datagram that arrives on that device:
 
 - a socket bound to the attachment's interface (`SO_BINDTODEVICE`), as the
-  backend's own sockets are;
+  backend's own IPv4 and IPv6 sockets are;
 - a socket bound to no device, such as an application's own socket on
-  UDP/2152, which is the only consumer an IPv6 endpoint can have. If the
+  UDP/2152 (the only consumer for an unconfigured IPv6 address on an ordinary
+  IPv4-only attachment). If the
   interface is enslaved to a VRF, such a socket belongs to the default VRF
   and counts only with `udp_l3mdev_accept`; see "An interface in a VRF"
   below.
@@ -728,9 +734,11 @@ Bind such a consumer to the attachment's interface instead.
 **Counter.** `EbpfGtpuDatapathCounters::downlink_missing_consumer`, from
 `datapath_snapshot`, counts every datagram refused this way, an
 outer-fragmented one at its first fragment. A rising value means that
-hand-offs are arriving while nothing drains them. On an IPv6 endpoint only an
-application's own socket can drain them, so without one the counter rises
-while the control port is open too. A G-PDU for no tunnel still counts as a
+hand-offs are arriving while nothing drains them. Opening the control port on
+an attachment with a configured IPv6 endpoint binds the backend's own
+interface-scoped IPv6 `UDP/2152` socket; on an ordinary IPv4-only attachment
+(which has no configured IPv6 control endpoint), only an application's own
+socket could drain an IPv6 hand-off. A G-PDU for no tunnel still counts as a
 lookup miss in `downlink_unknown_teid`, so one such datagram can raise both.
 A datagram that tc left to the stack's own lookup (see "An interface in a
 VRF" above) is not counted here. A hand-off that arrives in a VLAN above the
@@ -750,7 +758,8 @@ interface".
   of the attachment's endpoints is not this attachment's hand-off. tc passes
   it to the host as before.
 - Outer IPv6 fragments are passed to the host as before. The backend has no
-  IPv6 consumer, and tc does not look into a fragmented IPv6 packet.
+  outer-IPv6 reassembly consumer, and tc does not look into a fragmented IPv6
+  packet.
 - A datagram that a sender addresses to UDP/2153 or UDP/2154 itself is not
   steered by tc. The host answers it like any datagram for a closed port.
 - While the loader holds the traffic gate closed, tc passes every packet

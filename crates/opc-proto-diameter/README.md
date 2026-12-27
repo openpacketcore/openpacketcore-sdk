@@ -2043,6 +2043,29 @@ is modeled or authorized.
 `ApplicationId` before command code and role. Update callers that previously
 looked up commands by code and role alone; wire encodings are unchanged.
 
+## DOIC overload state, DRMP priority queue, redirect cache, TWAN-Identifier, and RFC 7542 NAI
+
+- `overload` (`feature = "base"`): bounded sans-IO RFC 7683 Reacting-Node
+  `DoicOverloadTracker` (`OC-OLR` host/realm scope tracking,
+  `OC-Sequence-Number` freshness, monotonic `OC-Validity-Duration` TTL and
+  `0`-duration termination, deterministic and `DRMP`-priority-aware `loss`
+  abatement) plus RFC 7944 `DrmpPriorityQueue` and `extract_drmp_priority`
+  (`PRIORITY_0`..=`PRIORITY_15`, defaulting to `PRIORITY_10`).
+- `routing` (`feature = "base"`): bounded sans-IO RFC 6733 `RedirectCache`
+  for `DIAMETER_REDIRECT_INDICATION` (`3006`), enforcing `DONT_CACHE`
+  immediate-only delivery, positive `Redirect-Max-Cache-Time` on cacheable
+  `Redirect-Host-Usage` scopes (`ALL_SESSION` through `ALL_HOST` with RFC 6733
+  §6.13 precedence), monotonic TTL expiry, and self/agent/`Route-Record`
+  redirect-loop filtering.
+- `avp::twan` (`feature = "base"`): typed, redacted 3GPP `3GPP-TWAN-Identifier`
+  (`AVP 29`, Vendor `10415`, TS 29.061 §16.4.7.2 / TS 29.274 §8.100) binary
+  `OctetString` codec enforcing `1..=32` SSID octets and exact 6-octet BSSID
+  framing.
+- `avp::nai` (`feature = "base"`): redacted, zeroize-on-drop `UserNameAvp`
+  (`RFC 6733 §8.14`) and `Rfc7542Nai` / `NaiView` (`RFC 7542 §§2.1–2.6, 3`)
+  validators that reject invalid UTF-8 and NUL/C0/DEL/C1 control characters
+  while preserving exact wire UTF-8 bytes without SASLprep mutation.
+
 ## Roadmap
 
 - Broaden typed application helpers beyond the current Rf and SWm subsets.

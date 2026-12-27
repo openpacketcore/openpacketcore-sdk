@@ -155,14 +155,7 @@ impl DnsQuery {
     pub fn new(mut input: ServiceDiscoveryInput) -> Result<Self, DnsError> {
         let name = DnsName::new(input.target.as_str())?;
         if input.mode == crate::ServiceDiscoveryMode::Address
-            && name.as_str().trim_end_matches('.').split('.').any(|label| {
-                label.is_empty()
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || label
-                        .bytes()
-                        .any(|c| !(c.is_ascii_alphanumeric() || c == b'-'))
-            })
+            && !crate::dns_wire::valid_host(name.as_str())
         {
             return Err(DnsError::InvalidQuery);
         }

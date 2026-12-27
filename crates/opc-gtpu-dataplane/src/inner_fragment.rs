@@ -389,4 +389,31 @@ mod tests {
         assert!(source.fragment(27, 1).is_none());
         assert!(source.fragment(19, 1).is_none());
     }
+
+    #[test]
+    fn fragmenter_computes_valid_header_checksums_across_ones_complement_zero_boundary() {
+        let packet = datagram(1_400, 0x4000);
+        let source = Ipv4FragmentSource::parse(&packet).unwrap();
+        // Probe an initial fragment header with ID = 0 and checksum = 0 to find
+        // the exact Identification that forces the first fragment's non-checksum
+        // words to sum to 0xFFFF (computed RFC 1071 checksum == 0x0000).
+        let probe = source.fragment(1_300, 1).unwrap();
+        let mut first_hdr = probe[0][..20].to_vec();
+        first_hdr[4..6].fill(0);
+        first_hdr[10..12].fill(0);
+        let boundary_id = internet_checksum(&first_hdr);
+        assert_ne!(boundary_id, 0);
+
+        let fragments = source.fragment(1_300, boundary_id).unwrap();
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(
+            u16::from_be_bytes([fragments[0][10], fragments[0][11]]),
+            0x0000,
+            "first fragment non-checksum sum 0xFFFF folds to 0x0000 header checksum"
+        );
+        for fragment in &fragments {
+            assert!(valid_ipv4_header(fragment).is_some());
+            assert_eq!(internet_checksum(&fragment[..20]), 0);
+        }
+    }
 }

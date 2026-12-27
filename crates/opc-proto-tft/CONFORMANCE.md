@@ -88,7 +88,11 @@ context and are intentionally not guessed by this value codec:
 - collisions with identifiers or precedence values in previously installed
   filters or other bearer TFTs;
 - whether the resulting TFT has an uplink-applicable filter;
-- mapping a codec failure to a GTP Cause or IKEv2 Notify; and
+- mapping a codec failure to a GTP Cause or IKEv2 Notify (`TftError::protocol_cause`
+  provides the transport-neutral TS 24.008 SM/ESM/5GSM cause `#41`/`#42`/`#44`/`#45`
+  and TS 29.274 GTPv2-C cause `#74`/`#75`/`#76`/`#77` classification, while
+  `TrafficFlowTemplate::validate_for_bearer_activation` and
+  `validate_for_bearer_modification` classify caller-supplied bearer state); and
 - allocation, policy, transaction replay, Child-SA, or dataplane behavior.
 
 GTPv2-C and IKEv2 typed procedure views must enforce those rules at their own

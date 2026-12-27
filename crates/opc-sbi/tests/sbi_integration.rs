@@ -887,3 +887,257 @@ async fn tls_client_requires_negotiated_h2_before_sending_requests() {
         "caller TLS config remains unchanged"
     );
 }
+
+#[tokio::test]
+async fn server_rejections_always_emit_application_problem_json_content_type() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let validator = SbiJwtValidator::new(
+        Arc::new(MockJwksResolver::new()),
+        Duration::from_secs(60),
+        "amf-audience".into(),
+        "nrf-issuer".into(),
+        false,
+        true,
+    );
+    let server = SbiServerBuilder::new(addr)
+        .with_auth_policy(Arc::new(validator))
+        .with_auth_service(
+            "https://nrf.example.test/nnrf-disc/v1".parse().unwrap(),
+            vec!["nnrf-disc".into()],
+        );
+    let app = axum::Router::new()
+        .route(
+            "/nnrf-disc/v1/panic",
+            axum::routing::get(|| async move {
+                panic!("simulated handler panic");
+                #[allow(unreachable_code)]
+                "unreachable"
+            }),
+        )
+        .route(
+            "/nnrf-disc/v1/domain-error",
+            axum::routing::get(|| async move {
+                let mut problem =
+                    opc_sbi::problem::ProblemDetails::new(StatusCode::UNPROCESSABLE_ENTITY);
+                problem.cause =
+                    Some(opc_sbi::problem::CauseCode::new("INVALID_QUERY_PARAM").unwrap());
+                problem.invalid_params = vec![opc_sbi::problem::InvalidParam::new(
+                    "target-nf-type",
+                    Some("unsupported value".into()),
+                )];
+                problem
+            }),
+        );
+    let task = tokio::spawn(server.run_with_listener(listener, app));
+    let client = SbiClientBuilder::new()
+        .with_http2_only(false)
+        .with_retry_policy(RetryPolicy::new(
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            Jitter::None,
+        ))
+        .build()
+        .unwrap();
+
+    // 1. Malformed SBI header (400 Bad Request) -> application/problem+json
+    let bad_header_resp = client
+        .send(
+            http::Request::builder()
+                .uri(format!("http://{addr}/nnrf-disc/v1/domain-error"))
+                .header("authorization", "Bearer mock-token-1")
+                .header("3gpp-sbi-message-priority", "+99")
+                .body(Vec::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_header_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_header_resp.headers()["content-type"],
+        "application/problem+json"
+    );
+
+    // 2. Handler panic containment (500 Internal Server Error) -> application/problem+json
+    let panic_resp = client
+        .send(
+            http::Request::builder()
+                .uri(format!("http://{addr}/nnrf-disc/v1/panic"))
+                .header("authorization", "Bearer mock-token-1")
+                .body(Vec::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(panic_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        panic_resp.headers()["content-type"],
+        "application/problem+json"
+    );
+
+    // 3. Domain ProblemDetails returned directly from axum handler (422) -> application/problem+json
+    let domain_resp = client
+        .send(
+            http::Request::builder()
+                .uri(format!("http://{addr}/nnrf-disc/v1/domain-error"))
+                .header("authorization", "Bearer mock-token-1")
+                .body(Vec::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(domain_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        domain_resp.headers()["content-type"],
+        "application/problem+json"
+    );
+    let parsed: opc_sbi::problem::ProblemDetails =
+        serde_json::from_slice(domain_resp.body()).unwrap();
+    assert_eq!(
+        parsed.cause.as_ref().map(|c| c.as_str()),
+        Some("INVALID_QUERY_PARAM")
+    );
+    assert_eq!(parsed.invalid_params.len(), 1);
+
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn circuit_breaker_ignores_all_4xx_statuses_and_trips_on_503_and_504() {
+    let producer = MockProducer::start().await;
+    let breakers = Arc::new(opc_sbi::client::circuit_breaker::CircuitBreakers::new(
+        1,
+        Duration::from_secs(30),
+        1,
+    ));
+    let client = SbiClientBuilder::new()
+        .with_http2_only(false)
+        .with_retry_policy(RetryPolicy::new(
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            Jitter::None,
+        ))
+        .with_circuit_breakers(breakers.clone())
+        .build()
+        .unwrap();
+    let consumer = MockConsumer::with_client(client);
+
+    // Every 4xx status (including 429) must keep a threshold=1 circuit breaker Closed.
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::CONFLICT,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        producer.set_override("/nnrf-disc/check", status, HashMap::new(), Vec::new());
+        let (got, _, _) = consumer
+            .send_get(
+                &format!("{}/nnrf-disc/check", producer.url()),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, status);
+        assert_eq!(
+            breakers
+                .get("127.0.0.1", "nnrf-disc")
+                .lock()
+                .unwrap()
+                .state(),
+            CircuitState::Closed,
+            "4xx status {status} must not trip the circuit breaker"
+        );
+    }
+
+    // 503 Service Unavailable and 504 Gateway Timeout MUST trip the breaker.
+    for (service, status) in [
+        ("svc-503", StatusCode::SERVICE_UNAVAILABLE),
+        ("svc-504", StatusCode::GATEWAY_TIMEOUT),
+    ] {
+        let path = format!("/{service}/v1/test");
+        producer.set_override(&path, status, HashMap::new(), Vec::new());
+        let (got, _, _) = consumer
+            .send_get(&format!("{}{path}", producer.url()), HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(got, status);
+        assert!(
+            matches!(
+                breakers.get("127.0.0.1", service).lock().unwrap().state(),
+                CircuitState::Open(_)
+            ),
+            "{status} must trip threshold=1 circuit breaker"
+        );
+        let second = consumer
+            .send_get(&format!("{}{path}", producer.url()), HashMap::new())
+            .await;
+        assert!(second.unwrap_err().contains("Circuit breaker is open"));
+    }
+}
+
+#[tokio::test]
+async fn tls_client_and_server_builder_negotiate_h2_alpn_end_to_end() {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    #[allow(deprecated)]
+    let server_tls = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = SbiServerBuilder::new(addr).with_tls(server_tls.clone());
+    let app =
+        axum::Router::new().route("/nnrf-disc/v1/ok", axum::routing::get(|| async { "h2-ok" }));
+    let task = tokio::spawn(server.run_with_listener(listener, app));
+
+    let client = SbiClientBuilder::new()
+        .with_tls(client_tls.clone())
+        .with_production_mode(true)
+        .build()
+        .unwrap();
+    let resp = client
+        .send(
+            http::Request::builder()
+                .uri(format!("https://{addr}/nnrf-disc/v1/ok"))
+                .body(Vec::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    task.abort();
+    let _ = task.await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body().as_ref(), b"h2-ok");
+    assert!(
+        server_tls.alpn_protocols.is_empty(),
+        "caller ServerConfig Arc must not be mutated"
+    );
+}

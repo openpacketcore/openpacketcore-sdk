@@ -512,3 +512,57 @@ fn owned_message_decode_rejects_truncation_without_panic() {
     let result = OwnedMessage::decode_owned(Bytes::from(encoded), DecodeContext::default());
     assert!(result.is_err());
 }
+
+#[cfg(feature = "base")]
+#[test]
+fn replay_corpus_through_doic_drmp_redirect_twan_and_nai_decoders() {
+    use std::time::Instant;
+
+    use opc_proto_diameter::avp::nai::{NaiView, UserNameAvp};
+    use opc_proto_diameter::avp::twan::TwanIdentifierAvp;
+    use opc_proto_diameter::overload::{extract_drmp_priority, DoicOverloadTracker};
+    use opc_proto_diameter::routing::{
+        DiameterRedirectTarget, RedirectCache, RedirectRequestContext,
+    };
+
+    let now = Instant::now();
+    let mut tracker = DoicOverloadTracker::with_defaults();
+    let mut redirect_cache = RedirectCache::with_defaults();
+
+    for (_path, bytes) in corpus_files() {
+        let _ = TwanIdentifierAvp::decode_payload(&bytes, DecodeContext::default(), 0);
+        let _ = TwanIdentifierAvp::decode_payload(
+            &bytes,
+            DecodeContext {
+                validation_level: ValidationLevel::Strict,
+                ..DecodeContext::default()
+            },
+            0,
+        );
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let _ = NaiView::parse(text);
+            let _ = UserNameAvp::try_new(text);
+            let _ = DiameterRedirectTarget::parse(text);
+        }
+        if let Ok((_, raw_avp)) = RawAvp::decode(&bytes, DecodeContext::default()) {
+            let _ = TwanIdentifierAvp::decode_avp(&raw_avp, DecodeContext::default());
+            let _ = UserNameAvp::decode_avp(&raw_avp, 0);
+        }
+        if let Ok((_, msg)) = Message::decode(&bytes, DecodeContext::default()) {
+            let _ = extract_drmp_priority(&msg, DecodeContext::default());
+            let _ = UserNameAvp::extract_from_message(&msg, DecodeContext::default());
+            let _ = tracker.ingest_answer(&msg, now, DecodeContext::default());
+            let _ = tracker.evaluate_request(&msg, now, DecodeContext::default());
+            let _ = RedirectRequestContext::from_request(&msg, DecodeContext::default());
+            let req_ctx = RedirectRequestContext::new(msg.header.application_id)
+                .with_origin_host("epdg.example.invalid")
+                .with_destination_realm("home.example.invalid");
+            let _ = redirect_cache.ingest_redirect_for_context(
+                &req_ctx,
+                &msg,
+                now,
+                DecodeContext::default(),
+            );
+        }
+    }
+}

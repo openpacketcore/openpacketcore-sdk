@@ -824,3 +824,74 @@ fn destination_policy_implements_remaining_prefix_and_scope_rules() {
         vec!["169.254.1.1:443", "127.0.0.1:443", "192.0.2.1:443"]
     );
 }
+
+#[test]
+fn rfc1123_hostnames_admit_leading_digits_and_reject_invalid_syntax_and_numeric_tlds() {
+    let max_label = "9".to_string() + &"a".repeat(61) + "0";
+    assert_eq!(max_label.len(), 63);
+    let max_fqdn = format!(
+        "{}.{}.{}.4{}z",
+        "1".repeat(63),
+        "2".repeat(63),
+        "3".repeat(63),
+        "5".repeat(59)
+    );
+    assert_eq!(max_fqdn.len(), 253);
+
+    for valid in [
+        "3gpp.example",
+        "1host.example",
+        "0.1.2.example",
+        "99-gateway.epc.mnc001.mcc001.3gppnetwork.org",
+        "99-gateway.epc.mnc001.mcc001.3gppnetwork.org.",
+        "a.b.c",
+        "a.",
+        "1host",
+        "xn--p1ai",
+        "peer.xn--p1ai.",
+        &format!("{max_label}.example"),
+        &max_fqdn,
+        &format!("{max_fqdn}."),
+    ] {
+        assert!(
+            DnsQuery::new(input(valid)).is_ok(),
+            "valid RFC 1123 hostname should be accepted: {valid}"
+        );
+    }
+
+    let too_long_label = format!("{}.example", "a".repeat(64));
+    let too_long_fqdn = format!("{max_fqdn}a");
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "peer.example..",
+        ".peer.example",
+        "peer..example",
+        "-peer.example",
+        "peer-.example",
+        "sub.-peer.example",
+        "sub.peer-.example",
+        "_peer.example",
+        "peer_1.example",
+        "192.0.2.1",
+        "192.0.2.1.",
+        "2001:db8::1",
+        "999.999.999.999",
+        "10.0.0.256",
+        "01.02.03.04",
+        "127.1",
+        "12345",
+        "host.123",
+        "host.123.",
+        "host.1-2",
+        &too_long_label,
+        &too_long_fqdn,
+    ] {
+        assert_eq!(
+            DnsQuery::new(input(invalid)).unwrap_err(),
+            DnsError::InvalidQuery,
+            "invalid RFC 1123 hostname must be rejected: {invalid}"
+        );
+    }
+}

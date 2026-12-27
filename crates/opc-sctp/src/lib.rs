@@ -1073,6 +1073,80 @@ pub struct HeartbeatConfig {
     pub path_max_retrans: Option<u16>,
 }
 
+/// RFC 6525 section 6.3.1 `SCTP_ENABLE_STREAM_RESET` configuration for raw
+/// (non-DTLS) SCTP endpoints and associations.
+///
+/// All capabilities default to `false`, matching the RFC 6525 default of
+/// denying incoming `RE-CONFIG` requests unless explicitly opted in.
+/// Associations protected by DTLS-over-SCTP (RFC 6083) must keep stream
+/// reconfiguration disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SctpStreamReconfigPolicy {
+    /// Process received incoming/outgoing SSN reset requests (`SCTP_ENABLE_RESET_STREAM_REQ`).
+    pub reset_streams: bool,
+    /// Process received SSN/TSN association reset requests (`SCTP_ENABLE_RESET_ASSOC_REQ`).
+    pub reset_association: bool,
+    /// Process received add-streams requests (`SCTP_ENABLE_CHANGE_ASSOC_REQ`).
+    pub add_streams: bool,
+}
+
+impl SctpStreamReconfigPolicy {
+    /// Return a policy with all RFC 6525 reconfiguration request types disabled.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            reset_streams: false,
+            reset_association: false,
+            add_streams: false,
+        }
+    }
+
+    /// Return a policy enabling incoming/outgoing stream SSN resets (`0x01`).
+    #[must_use]
+    pub const fn stream_resets_only() -> Self {
+        Self {
+            reset_streams: true,
+            reset_association: false,
+            add_streams: false,
+        }
+    }
+
+    /// Return a policy enabling all RFC 6525 reconfiguration request types (`0x07`).
+    #[must_use]
+    pub const fn all_enabled() -> Self {
+        Self {
+            reset_streams: true,
+            reset_association: true,
+            add_streams: true,
+        }
+    }
+
+    /// Return whether any RFC 6525 reconfiguration request capability is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        self.reset_streams || self.reset_association || self.add_streams
+    }
+}
+
+/// Direction selector for [`SctpAssociation::reset_streams`] (RFC 6525 section 6.3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SctpStreamResetDirection {
+    /// Reset incoming stream sequence numbers (`SCTP_STREAM_RESET_INCOMING`).
+    Incoming,
+    /// Reset outgoing stream sequence numbers (`SCTP_STREAM_RESET_OUTGOING`).
+    Outgoing,
+    /// Reset both incoming and outgoing stream sequence numbers.
+    Both,
+}
+
+/// Select abortive close (`SO_LINGER` with zero timeout) on a borrowed Unix stream
+/// socket descriptor before closing it, emitting a protocol reset (such as TCP `RST`
+/// or SCTP `ABORT`) rather than graceful shutdown.
+#[cfg(unix)]
+pub fn set_socket_abort_on_close(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    opc_libsctp_sys::set_abort_on_close(fd)
+}
+
 /// SCTP endpoint configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SctpEndpointConfig {
@@ -1090,6 +1164,8 @@ pub struct SctpEndpointConfig {
     pub rto: RtoConfig,
     /// Optional heartbeat policy.
     pub heartbeat: HeartbeatConfig,
+    /// Optional RFC 6525 stream reconfiguration policy (disabled by default).
+    pub stream_reconfig: SctpStreamReconfigPolicy,
 }
 
 impl SctpEndpointConfig {
@@ -1103,6 +1179,7 @@ impl SctpEndpointConfig {
             max_message_bytes: 1024 * 1024,
             rto: RtoConfig::default(),
             heartbeat: HeartbeatConfig::default(),
+            stream_reconfig: SctpStreamReconfigPolicy::default(),
         }
     }
 
@@ -1111,6 +1188,13 @@ impl SctpEndpointConfig {
         let mut config = Self::one_to_one(local_addr);
         config.mode = SctpMode::OneToMany;
         config
+    }
+
+    /// Configure RFC 6525 `SCTP_ENABLE_STREAM_RESET` policy for non-DTLS endpoints.
+    #[must_use]
+    pub const fn with_stream_reconfiguration(mut self, policy: SctpStreamReconfigPolicy) -> Self {
+        self.stream_reconfig = policy;
+        self
     }
 
     /// Validate endpoint constraints before opening a socket.
@@ -1144,6 +1228,8 @@ pub struct SctpConnectConfig {
     pub rto: RtoConfig,
     /// Optional heartbeat policy.
     pub heartbeat: HeartbeatConfig,
+    /// Optional RFC 6525 stream reconfiguration policy (disabled by default).
+    pub stream_reconfig: SctpStreamReconfigPolicy,
 }
 
 impl SctpConnectConfig {
@@ -1157,7 +1243,15 @@ impl SctpConnectConfig {
             max_message_bytes: 1024 * 1024,
             rto: RtoConfig::default(),
             heartbeat: HeartbeatConfig::default(),
+            stream_reconfig: SctpStreamReconfigPolicy::default(),
         }
+    }
+
+    /// Configure RFC 6525 `SCTP_ENABLE_STREAM_RESET` policy for non-DTLS associations.
+    #[must_use]
+    pub const fn with_stream_reconfiguration(mut self, policy: SctpStreamReconfigPolicy) -> Self {
+        self.stream_reconfig = policy;
+        self
     }
 
     /// Validate association constraints before opening a socket.
@@ -3365,17 +3459,75 @@ impl SctpAssociation {
     }
 
     /// Return whether this association is still at RFC 6083's initial
-    /// SCTP-AUTH boundary.
+    /// SCTP-AUTH boundary with stream reconfiguration disabled.
     ///
-    /// A true result proves that authenticated DATA was configured, the
-    /// association remains open, no user DATA has been sent or received
+    /// A true result proves that authenticated DATA was configured, RFC 6525
+    /// stream reconfiguration was never enabled on this endpoint/association,
+    /// the association remains open, no user DATA has been sent or received
     /// through this handle, and key identifier 0 is the only installed and
     /// active key. A DTLS-over-SCTP adapter should check this immediately
     /// before consuming the association so an earlier caller cannot silently
-    /// bypass the exporter-driven key transition.
+    /// bypass the exporter-driven key transition or permit mid-association
+    /// stream resets.
     #[must_use]
     pub fn is_pristine_rfc6083_auth_state(&self) -> bool {
         self.imp.is_pristine_rfc6083_auth_state()
+    }
+
+    /// Return whether RFC 6525 stream reconfiguration was enabled on this association.
+    #[must_use]
+    pub fn has_stream_reconfiguration_enabled(&self) -> bool {
+        self.imp.has_stream_reconfiguration_enabled()
+    }
+
+    /// Read back the kernel's `SCTP_ENABLE_STREAM_RESET` flags (RFC 6525 section 6.3.1).
+    pub fn stream_reconfiguration(&self) -> Result<SctpStreamReconfigPolicy, SctpError> {
+        self.imp.stream_reconfiguration()
+    }
+
+    /// Update `SCTP_ENABLE_STREAM_RESET` (RFC 6525 section 6.3.1) on a non-DTLS association.
+    ///
+    /// When any capability is enabled, this also subscribes to the RFC 6525
+    /// reconfiguration notifications (`SCTP_STREAM_RESET_EVENT`,
+    /// `SCTP_ASSOC_RESET_EVENT`, and `SCTP_STREAM_CHANGE_EVENT`) so completed
+    /// or denied peer `RE-CONFIG` outcomes are surfaced through [`Self::recv`].
+    pub fn set_stream_reconfiguration(
+        &self,
+        policy: SctpStreamReconfigPolicy,
+    ) -> Result<(), SctpError> {
+        self.imp.set_stream_reconfiguration(policy)
+    }
+
+    /// Request incoming and/or outgoing stream SSN reset via `SCTP_RESET_STREAMS`
+    /// (RFC 6525 section 6.3.2).
+    ///
+    /// An empty `streams` slice resets all streams in the selected direction(s).
+    /// Lists exceeding [`MAX_RESET_STREAM_IDS`] fail with [`SctpError::InvalidConfig`].
+    pub fn reset_streams(
+        &self,
+        direction: SctpStreamResetDirection,
+        streams: &[u16],
+    ) -> Result<(), SctpError> {
+        validate_reset_streams_request(streams)?;
+        self.imp.reset_streams(direction, streams)
+    }
+
+    /// Request an association SSN/TSN reset via `SCTP_RESET_ASSOC` (RFC 6525 section 6.3.3).
+    pub fn reset_association_streams(&self) -> Result<(), SctpError> {
+        self.imp.reset_association_streams()
+    }
+
+    /// Request additional incoming and/or outgoing streams via `SCTP_ADD_STREAMS`
+    /// (RFC 6525 section 6.3.4).
+    ///
+    /// Both counts being zero fails with [`SctpError::InvalidConfig`].
+    pub fn add_streams(
+        &self,
+        inbound_streams: u16,
+        outbound_streams: u16,
+    ) -> Result<(), SctpError> {
+        validate_add_streams_request(inbound_streams, outbound_streams)?;
+        self.imp.add_streams(inbound_streams, outbound_streams)
     }
 
     /// Install one association-scoped SCTP-AUTH key.
@@ -4016,6 +4168,62 @@ fn sender_dry_io_err(operation: &'static str, source: io::Error) -> SctpError {
     }
 }
 
+fn validate_reset_streams_request(streams: &[u16]) -> Result<(), SctpError> {
+    if streams.len() > MAX_RESET_STREAM_IDS {
+        return Err(SctpError::InvalidConfig {
+            field: "streams",
+            reason: "stream reset list exceeds MAX_RESET_STREAM_IDS",
+        });
+    }
+    Ok(())
+}
+
+fn validate_add_streams_request(
+    inbound_streams: u16,
+    outbound_streams: u16,
+) -> Result<(), SctpError> {
+    if inbound_streams == 0 && outbound_streams == 0 {
+        return Err(SctpError::InvalidConfig {
+            field: "add_streams",
+            reason: "must request at least one inbound or outbound stream",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+const fn sys_stream_reset_config(
+    policy: SctpStreamReconfigPolicy,
+) -> opc_libsctp_sys::StreamResetConfig {
+    opc_libsctp_sys::StreamResetConfig {
+        reset_stream_req: policy.reset_streams,
+        reset_assoc_req: policy.reset_association,
+        change_assoc_req: policy.add_streams,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const fn policy_from_sys_stream_reset(
+    config: opc_libsctp_sys::StreamResetConfig,
+) -> SctpStreamReconfigPolicy {
+    SctpStreamReconfigPolicy {
+        reset_streams: config.reset_stream_req,
+        reset_association: config.reset_assoc_req,
+        add_streams: config.change_assoc_req,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const fn sys_stream_reset_direction(
+    direction: SctpStreamResetDirection,
+) -> opc_libsctp_sys::StreamResetDirection {
+    match direction {
+        SctpStreamResetDirection::Incoming => opc_libsctp_sys::StreamResetDirection::Incoming,
+        SctpStreamResetDirection::Outgoing => opc_libsctp_sys::StreamResetDirection::Outgoing,
+        SctpStreamResetDirection::Both => opc_libsctp_sys::StreamResetDirection::Both,
+    }
+}
+
 #[cfg(test)]
 mod lifecycle_tests;
 
@@ -4033,6 +4241,7 @@ mod platform {
         socket: Arc<SctpSocket>,
         mode: SctpMode,
         authentication: Option<SctpAuthenticationConfig>,
+        stream_reconfig_enabled: bool,
     }
 
     #[derive(Debug)]
@@ -4048,6 +4257,7 @@ mod platform {
         auth_events: tokio::sync::broadcast::Sender<AuthLifecycleSignal>,
         authentication: Option<SctpAuthenticationConfig>,
         user_data_observed: AtomicBool,
+        stream_reconfig_enabled: AtomicBool,
     }
 
     #[derive(Debug)]
@@ -4100,6 +4310,7 @@ mod platform {
             config.nodelay,
             config.rto,
             config.heartbeat,
+            config.stream_reconfig,
             authentication,
         )?;
         if config.local_addrs.len() == 1 {
@@ -4120,6 +4331,7 @@ mod platform {
             }),
             mode: config.mode,
             authentication,
+            stream_reconfig_enabled: config.stream_reconfig.is_enabled(),
         })
     }
 
@@ -4143,6 +4355,7 @@ mod platform {
             config.nodelay,
             config.rto,
             config.heartbeat,
+            config.stream_reconfig,
             authentication,
         );
         configure_result?;
@@ -4201,6 +4414,7 @@ mod platform {
             auth_events,
             authentication,
             user_data_observed: AtomicBool::new(false),
+            stream_reconfig_enabled: AtomicBool::new(config.stream_reconfig.is_enabled()),
         })
     }
 
@@ -4260,6 +4474,7 @@ mod platform {
                         auth_events,
                         authentication: self.authentication,
                         user_data_observed: AtomicBool::new(false),
+                        stream_reconfig_enabled: AtomicBool::new(self.stream_reconfig_enabled),
                     })
                 }
                 Err(source) => {
@@ -4340,7 +4555,12 @@ mod platform {
             if !self.socket.is_open() {
                 return Err(SctpError::Closed);
             }
-            for kind in [0x8006, 0x800a, 0x800b, 0x800c] {
+            for kind in [
+                opc_libsctp_sys::SCTP_PARTIAL_DELIVERY_EVENT_NOTIFICATION,
+                opc_libsctp_sys::SCTP_STREAM_RESET_EVENT_NOTIFICATION,
+                opc_libsctp_sys::SCTP_ASSOC_RESET_EVENT_NOTIFICATION,
+                opc_libsctp_sys::SCTP_STREAM_CHANGE_EVENT_NOTIFICATION,
+            ] {
                 self.socket
                     .fd
                     .with_fd(|fd| opc_libsctp_sys::set_event(fd, 0, kind, true))
@@ -4355,10 +4575,88 @@ mod platform {
             Ok(())
         }
 
+        pub fn has_stream_reconfiguration_enabled(&self) -> bool {
+            self.stream_reconfig_enabled.load(Ordering::Acquire)
+        }
+
+        pub fn stream_reconfiguration(&self) -> Result<SctpStreamReconfigPolicy, SctpError> {
+            self.ensure_open()?;
+            let config = self
+                .socket
+                .fd
+                .with_fd(|fd| opc_libsctp_sys::stream_reset_config(fd, 0))
+                .map_err(|source| {
+                    path_control_io_err("stream_reset_config", "stream_reconfiguration", source)
+                })?;
+            Ok(policy_from_sys_stream_reset(config))
+        }
+
+        pub fn set_stream_reconfiguration(
+            &self,
+            policy: SctpStreamReconfigPolicy,
+        ) -> Result<(), SctpError> {
+            self.ensure_open()?;
+            if policy.is_enabled() {
+                self.stream_reconfig_enabled.store(true, Ordering::Release);
+            }
+            self.socket
+                .fd
+                .with_fd(|fd| Ok(apply_stream_reconfiguration_on_fd(fd, policy)))
+                .map_err(|source| io_err("set_stream_reconfiguration", source))?
+        }
+
+        pub fn reset_streams(
+            &self,
+            direction: SctpStreamResetDirection,
+            streams: &[u16],
+        ) -> Result<(), SctpError> {
+            self.ensure_open()?;
+            self.socket
+                .fd
+                .with_fd(|fd| {
+                    opc_libsctp_sys::reset_streams(
+                        fd,
+                        0,
+                        sys_stream_reset_direction(direction),
+                        streams,
+                    )
+                })
+                .map_err(|source| {
+                    path_control_io_err("reset_streams", "stream_reconfiguration", source)
+                })
+        }
+
+        pub fn reset_association_streams(&self) -> Result<(), SctpError> {
+            self.ensure_open()?;
+            self.socket
+                .fd
+                .with_fd(|fd| opc_libsctp_sys::reset_association(fd, 0))
+                .map_err(|source| {
+                    path_control_io_err("reset_association", "stream_reconfiguration", source)
+                })
+        }
+
+        pub fn add_streams(
+            &self,
+            inbound_streams: u16,
+            outbound_streams: u16,
+        ) -> Result<(), SctpError> {
+            self.ensure_open()?;
+            self.socket
+                .fd
+                .with_fd(|fd| {
+                    opc_libsctp_sys::add_streams(fd, 0, inbound_streams, outbound_streams)
+                })
+                .map_err(|source| {
+                    path_control_io_err("add_streams", "stream_reconfiguration", source)
+                })
+        }
+
         pub fn is_pristine_rfc6083_auth_state(&self) -> bool {
             if self.authentication.is_none()
                 || !self.socket.is_open()
                 || self.user_data_observed.load(Ordering::Acquire)
+                || self.stream_reconfig_enabled.load(Ordering::Acquire)
             {
                 return false;
             }
@@ -5076,12 +5374,39 @@ mod platform {
         }
     }
 
+    fn apply_stream_reconfiguration_on_fd(
+        fd: std::os::fd::BorrowedFd<'_>,
+        stream_reconfig: SctpStreamReconfigPolicy,
+    ) -> Result<(), SctpError> {
+        opc_libsctp_sys::set_stream_reset_config(fd, 0, sys_stream_reset_config(stream_reconfig))
+            .map_err(|source| {
+            path_control_io_err("set_stream_reset_config", "stream_reconfiguration", source)
+        })?;
+        if stream_reconfig.is_enabled() {
+            for kind in [
+                opc_libsctp_sys::SCTP_STREAM_RESET_EVENT_NOTIFICATION,
+                opc_libsctp_sys::SCTP_ASSOC_RESET_EVENT_NOTIFICATION,
+                opc_libsctp_sys::SCTP_STREAM_CHANGE_EVENT_NOTIFICATION,
+            ] {
+                opc_libsctp_sys::set_event(fd, 0, kind, true).map_err(|source| {
+                    path_control_io_err(
+                        "enable_stream_reconfiguration_events",
+                        "stream_reconfiguration",
+                        source,
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn configure_fd(
         fd: std::os::fd::BorrowedFd<'_>,
         init: InitConfig,
         nodelay: bool,
         rto: RtoConfig,
         heartbeat: HeartbeatConfig,
+        stream_reconfig: SctpStreamReconfigPolicy,
         authentication: Option<SctpAuthenticationConfig>,
     ) -> Result<(), SctpError> {
         if let Some(authentication) = authentication {
@@ -5113,6 +5438,12 @@ mod platform {
             ..opc_libsctp_sys::EventSubscriptions::default()
         };
         opc_libsctp_sys::set_events(fd, events).map_err(|source| io_err("set_events", source))?;
+        if stream_reconfig.is_enabled() {
+            opc_libsctp_sys::set_reconfig_supported(fd, true).map_err(|source| {
+                path_control_io_err("set_reconfig_supported", "stream_reconfiguration", source)
+            })?;
+            apply_stream_reconfiguration_on_fd(fd, stream_reconfig)?;
+        }
         if rto != RtoConfig::default() {
             opc_libsctp_sys::set_rto_parameters(
                 fd,
@@ -5225,6 +5556,39 @@ mod platform {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_authenticated_association_for_test(
+        stream_reconfig: SctpStreamReconfigPolicy,
+    ) -> (SctpAssociation, std::os::unix::net::UnixStream) {
+        let (local, peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        local.set_nonblocking(true).expect("nonblocking local");
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let async_fd = AsyncOwnedFd::new(local.into()).expect("async registration");
+        let authentication = Some(SctpAuthenticationConfig::data());
+        let (auth_events, _rx) = tokio::sync::broadcast::channel(16);
+        let imp = Association {
+            socket: Arc::new(SctpSocket {
+                fd: SocketDescriptor::new(async_fd),
+                max_message_bytes: 65_536,
+                recv_owner: ReceiveOwner::new(),
+                metrics: SctpMetrics::default(),
+                closed: AtomicBool::new(false),
+            }),
+            mode: SctpMode::OneToOne,
+            peer_paths: SctpPathTracker::new(&[]),
+            recv_gate: tokio::sync::Mutex::new(()),
+            path_control_gate: Mutex::new(()),
+            writer_control_gate: tokio::sync::Mutex::new(()),
+            sender_drain: SctpSenderDrainTracker::default(),
+            auth_keys: auth_key_ledger(authentication),
+            auth_events,
+            authentication,
+            user_data_observed: AtomicBool::new(false),
+            stream_reconfig_enabled: AtomicBool::new(stream_reconfig.is_enabled()),
+        };
+        (SctpAssociation { imp: Arc::new(imp) }, peer)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -5316,6 +5680,42 @@ mod platform {
         }
 
         pub fn enable_lifecycle_notifications(&self) -> Result<(), SctpError> {
+            Err(SctpError::UnsupportedPlatform)
+        }
+
+        pub fn has_stream_reconfiguration_enabled(&self) -> bool {
+            let _ = self;
+            false
+        }
+
+        pub fn stream_reconfiguration(&self) -> Result<SctpStreamReconfigPolicy, SctpError> {
+            Err(SctpError::UnsupportedPlatform)
+        }
+
+        pub fn set_stream_reconfiguration(
+            &self,
+            _policy: SctpStreamReconfigPolicy,
+        ) -> Result<(), SctpError> {
+            Err(SctpError::UnsupportedPlatform)
+        }
+
+        pub fn reset_streams(
+            &self,
+            _direction: SctpStreamResetDirection,
+            _streams: &[u16],
+        ) -> Result<(), SctpError> {
+            Err(SctpError::UnsupportedPlatform)
+        }
+
+        pub fn reset_association_streams(&self) -> Result<(), SctpError> {
+            Err(SctpError::UnsupportedPlatform)
+        }
+
+        pub fn add_streams(
+            &self,
+            _inbound_streams: u16,
+            _outbound_streams: u16,
+        ) -> Result<(), SctpError> {
             Err(SctpError::UnsupportedPlatform)
         }
 
@@ -8939,5 +9339,230 @@ mod tests {
         facade_abort
             .abort_on_wire()
             .expect("idempotent facade abort");
+    }
+
+    #[tokio::test]
+    async fn stream_reconfiguration_policy_bounds_and_dtls_prohibition() {
+        let endpoint = SctpEndpointConfig::one_to_one("127.0.0.1:38412".parse().unwrap());
+        assert_eq!(
+            endpoint.stream_reconfig,
+            SctpStreamReconfigPolicy::disabled()
+        );
+        assert!(!endpoint.stream_reconfig.is_enabled());
+        let enabled_endpoint =
+            endpoint.with_stream_reconfiguration(SctpStreamReconfigPolicy::all_enabled());
+        assert!(enabled_endpoint.stream_reconfig.is_enabled());
+
+        let connect = SctpConnectConfig::new("127.0.0.1:38412".parse().unwrap());
+        assert_eq!(
+            connect.stream_reconfig,
+            SctpStreamReconfigPolicy::disabled()
+        );
+        let enabled_connect =
+            connect.with_stream_reconfiguration(SctpStreamReconfigPolicy::stream_resets_only());
+        assert_eq!(
+            enabled_connect.stream_reconfig,
+            SctpStreamReconfigPolicy {
+                reset_streams: true,
+                reset_association: false,
+                add_streams: false,
+            }
+        );
+
+        for bits in 0_u32..=0x07 {
+            let sys = opc_libsctp_sys::StreamResetConfig::from_bits(bits).unwrap();
+            let policy = policy_from_sys_stream_reset(sys);
+            assert_eq!(sys_stream_reset_config(policy), sys);
+            assert_eq!(policy.is_enabled(), bits != 0);
+        }
+        assert_eq!(
+            sys_stream_reset_direction(SctpStreamResetDirection::Incoming).to_flags(),
+            0x01
+        );
+        assert_eq!(
+            sys_stream_reset_direction(SctpStreamResetDirection::Outgoing).to_flags(),
+            0x02
+        );
+        assert_eq!(
+            sys_stream_reset_direction(SctpStreamResetDirection::Both).to_flags(),
+            0x03
+        );
+
+        assert!(validate_reset_streams_request(&[]).is_ok());
+        assert!(validate_reset_streams_request(&[0; MAX_RESET_STREAM_IDS]).is_ok());
+        assert!(matches!(
+            validate_reset_streams_request(&[0; MAX_RESET_STREAM_IDS + 1]),
+            Err(SctpError::InvalidConfig {
+                field: "streams",
+                ..
+            })
+        ));
+        assert!(validate_add_streams_request(1, 0).is_ok());
+        assert!(validate_add_streams_request(0, 1).is_ok());
+        assert!(matches!(
+            validate_add_streams_request(0, 0),
+            Err(SctpError::InvalidConfig {
+                field: "add_streams",
+                ..
+            })
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            let (pristine, _peer1) = platform::synthetic_authenticated_association_for_test(
+                SctpStreamReconfigPolicy::disabled(),
+            );
+            assert!(!pristine.has_stream_reconfiguration_enabled());
+            assert!(
+                pristine.is_pristine_rfc6083_auth_state(),
+                "disabled stream reconfiguration keeps authenticated association RFC 6083 pristine"
+            );
+            assert!(matches!(
+                pristine.reset_streams(
+                    SctpStreamResetDirection::Outgoing,
+                    &[0; MAX_RESET_STREAM_IDS + 1]
+                ),
+                Err(SctpError::InvalidConfig {
+                    field: "streams",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                pristine.add_streams(0, 0),
+                Err(SctpError::InvalidConfig {
+                    field: "add_streams",
+                    ..
+                })
+            ));
+            // Attempting to enable stream reconfiguration permanently marks the
+            // association ineligible for DTLS-over-SCTP protection even if the
+            // underlying socket rejects IPPROTO_SCTP options.
+            let _ =
+                pristine.set_stream_reconfiguration(SctpStreamReconfigPolicy::stream_resets_only());
+            assert!(pristine.has_stream_reconfiguration_enabled());
+            assert!(
+                !pristine.is_pristine_rfc6083_auth_state(),
+                "enabling stream reconfiguration must disqualify RFC 6083 DTLS binding"
+            );
+
+            let (preconfigured, _peer2) = platform::synthetic_authenticated_association_for_test(
+                SctpStreamReconfigPolicy::all_enabled(),
+            );
+            assert!(preconfigured.has_stream_reconfiguration_enabled());
+            assert!(!preconfigured.is_pristine_rfc6083_auth_state());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::fd::AsFd;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut peer = std::net::TcpStream::connect(addr).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            set_socket_abort_on_close(accepted.as_fd()).unwrap();
+            drop(accepted);
+            let mut buf = [0_u8; 8];
+            assert_eq!(
+                peer.read(&mut buf).unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn loopback_stream_reconfiguration_enables_options_and_processes_reconfig_events() {
+        let policy = SctpStreamReconfigPolicy::all_enabled();
+        let server = match SctpEndpoint::bind(
+            SctpEndpointConfig::one_to_one("127.0.0.1:0".parse().unwrap())
+                .with_stream_reconfiguration(policy),
+        ) {
+            Ok(server) => server,
+            Err(SctpError::Io {
+                operation: "socket",
+                source,
+            }) => {
+                assert!(opc_libsctp_sys::is_sctp_capability_unavailable(&source));
+                return;
+            }
+            Err(other) => panic!("unexpected stream-reconfig endpoint bind error: {other}"),
+        };
+        let server_addr = server.local_addresses().unwrap()[0];
+        let client_connect = SctpAssociation::connect(
+            SctpConnectConfig::new(server_addr).with_stream_reconfiguration(policy),
+        );
+        let (client, accepted) = tokio::join!(client_connect, server.accept());
+        let client = client.unwrap();
+        let accepted = accepted.unwrap();
+
+        assert!(client.has_stream_reconfiguration_enabled());
+        assert!(accepted.has_stream_reconfiguration_enabled());
+        assert_eq!(client.stream_reconfiguration().unwrap(), policy);
+        assert_eq!(accepted.stream_reconfiguration().unwrap(), policy);
+
+        client
+            .send(OutboundMessage::ordered(
+                Bytes::from_static(b"before-reset"),
+                1,
+                NGAP_PPID,
+            ))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = accepted.recv().await.unwrap();
+                if !message.notification {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("bounded pre-reset payload delivery");
+        assert_eq!(first.payload, Bytes::from_static(b"before-reset"));
+        assert_eq!(first.stream_id, 1);
+
+        client
+            .reset_streams(SctpStreamResetDirection::Outgoing, &[1])
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let item = accepted.recv().await.unwrap();
+                if matches!(item.event, Some(SctpEvent::StreamReset { .. })) {
+                    break item.event;
+                }
+            }
+        })
+        .await
+        .expect("bounded stream reset notification");
+        assert!(matches!(
+            event,
+            Some(SctpEvent::StreamReset {
+                incoming: true,
+                status: SctpReconfigurationStatus::Completed,
+                ..
+            })
+        ));
+
+        client
+            .send(OutboundMessage::ordered(
+                Bytes::from_static(b"after-reset"),
+                1,
+                NGAP_PPID,
+            ))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = accepted.recv().await.unwrap();
+                if !message.notification {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("bounded post-reset payload delivery");
+        assert_eq!(second.payload, Bytes::from_static(b"after-reset"));
+        assert_eq!(second.stream_id, 1);
     }
 }

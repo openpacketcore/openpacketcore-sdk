@@ -48,7 +48,7 @@ pub use messages::{
     ConfigurationUpdateComplete, MmMessageBody, NasKeySetIdentifier, OptionalIe, RawMessageBody,
     RegistrationAccept, RegistrationRequest, RegistrationResult, RegistrationResultFlags,
     RegistrationType, SecurityModeCommand, SecurityModeComplete, SelectedNasSecurityAlgorithms,
-    SmMessageBody,
+    SmMessageBody, UeSecurityCapability,
 };
 pub use security::{
     nea2_cipher, nia2_mac, AesNasSecurityAlgorithms, NasAesKey, NasAesKeyResolver,

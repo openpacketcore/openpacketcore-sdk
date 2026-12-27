@@ -4,7 +4,7 @@ use nix::sys::socket::{
     recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags, SockaddrStorage,
 };
 use std::io::{self, IoSlice, IoSliceMut};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 pub(crate) struct Received {
@@ -23,20 +23,7 @@ fn invalid() -> io::Error {
 }
 
 pub(crate) fn local_tuple(ip: IpAddr, port: u16, ifindex: u32) -> SocketAddr {
-    match ip {
-        IpAddr::V4(_) => SocketAddr::new(ip, port),
-        IpAddr::V6(ip) => SocketAddrV6::new(
-            ip,
-            port,
-            0,
-            if ip.is_unicast_link_local() {
-                ifindex
-            } else {
-                0
-            },
-        )
-        .into(),
-    }
+    super::canonical_local_tuple(ip, port, ifindex)
 }
 
 pub(crate) fn set_packet_info(fd: BorrowedFd<'_>, ipv6: bool) -> io::Result<()> {

@@ -150,6 +150,91 @@ pub enum ProfileValidationError {
     MissingUsageReport,
 }
 
+impl ProfileValidationError {
+    /// Map this profile validation error to the normative PFCP response
+    /// [`CauseValue`](crate::ie::CauseValue) per TS 29.244 §§7.6.3–7.6.10 and
+    /// Table 8.2.1-1.
+    ///
+    /// In particular, missing mandatory IEs (such as `Node ID` in `PFCP Session
+    /// Establishment Request`, Table 7.5.2.1-1) map to
+    /// [`CauseValue::MandatoryIeMissing`](crate::ie::CauseValue::MandatoryIeMissing)
+    /// (`66`), while missing conditional IEs map to
+    /// [`CauseValue::ConditionalIeMissing`](crate::ie::CauseValue::ConditionalIeMissing)
+    /// (`67`).
+    #[must_use]
+    pub fn rejection_cause(&self) -> crate::ie::CauseValue {
+        use crate::ie::CauseValue;
+        match self {
+            Self::MissingIe { .. } => CauseValue::MandatoryIeMissing,
+            Self::MissingForwardingParameters { .. }
+            | Self::MissingDestinationInterface { .. }
+            | Self::MissingUsageReport => CauseValue::ConditionalIeMissing,
+            Self::TypedDecode { source, .. } => match source.code() {
+                DecodeErrorCode::Truncated
+                | DecodeErrorCode::LengthOverflow
+                | DecodeErrorCode::InvalidLength { .. }
+                | DecodeErrorCode::MessageLengthExceeded => CauseValue::InvalidLength,
+                _ => CauseValue::MandatoryIeIncorrect,
+            },
+            Self::MissingRuleReference { .. } => CauseValue::RuleCreationModificationFailure,
+            Self::DuplicateIe { .. }
+            | Self::InvalidCombination { .. }
+            | Self::SeidPresence { .. }
+            | Self::MissingOperation { .. }
+            | Self::MissingTrafficMatch { .. } => CauseValue::MandatoryIeIncorrect,
+            Self::UnsupportedMessageType { .. } => CauseValue::ServiceNotSupported,
+            Self::RawEncode { .. } => CauseValue::RequestRejected,
+        }
+    }
+
+    /// Return the TS 29.244 IE type code for the `Offending IE` response IE
+    /// (§8.2.22), when this failure identifies a specific named IE.
+    #[must_use]
+    pub fn offending_ie_type(&self) -> Option<u16> {
+        match self {
+            Self::MissingIe { ie, .. } | Self::DuplicateIe { ie, .. } => ie_type_by_name(ie),
+            Self::MissingForwardingParameters { .. } => Some(IeType::ForwardingParameters as u16),
+            Self::MissingDestinationInterface { .. } => Some(IeType::DestinationInterface as u16),
+            Self::MissingUsageReport => Some(IeType::UsageReport as u16),
+            _ => None,
+        }
+    }
+
+    /// Construct the typed [`OffendingIe`](crate::ie::OffendingIe) response IE
+    /// (§8.2.22) when [`Self::offending_ie_type`] identifies an IE type.
+    #[must_use]
+    pub fn offending_ie(&self) -> Option<crate::ie::OffendingIe> {
+        self.offending_ie_type()
+            .map(|ie_type| crate::ie::OffendingIe { ie_type })
+    }
+}
+
+fn ie_type_by_name(name: &str) -> Option<u16> {
+    match name {
+        "Create PDR" => Some(IeType::CreatePdr as u16),
+        "PDI" => Some(IeType::Pdi as u16),
+        "Create FAR" => Some(IeType::CreateFar as u16),
+        "Forwarding Parameters" => Some(IeType::ForwardingParameters as u16),
+        "Cause" => Some(IeType::Cause as u16),
+        "Source Interface" => Some(IeType::SourceInterface as u16),
+        "Precedence" => Some(IeType::Precedence as u16),
+        "Report Type" => Some(IeType::ReportType as u16),
+        "Destination Interface" => Some(IeType::DestinationInterface as u16),
+        "Apply Action" => Some(IeType::ApplyAction as u16),
+        "PDR ID" => Some(IeType::PdrId as u16),
+        "F-SEID" => Some(IeType::FSeid as u16),
+        "Node ID" => Some(IeType::NodeId as u16),
+        "Usage Report" => Some(IeType::UsageReport as u16),
+        "URR ID" => Some(IeType::UrrId as u16),
+        "Recovery Time Stamp" => Some(IeType::RecoveryTimeStamp as u16),
+        "Node Report Type" => Some(IeType::NodeReportType as u16),
+        "FAR ID" => Some(IeType::FarId as u16),
+        "QER ID" => Some(IeType::QerId as u16),
+        "PFCP Session Change Info" => Some(IeType::PfcpSessionChangeInfo as u16),
+        _ => None,
+    }
+}
+
 /// Validate a structurally decoded message against PFCP Production Profile v1.
 pub fn validate_production_v1(
     header: &Header,

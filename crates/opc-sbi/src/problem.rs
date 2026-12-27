@@ -176,6 +176,10 @@ pub struct ProblemDetails {
 }
 
 impl ProblemDetails {
+    /// Standard media type for HTTP Problem Details responses
+    /// (RFC 7807 §3, 3GPP TS 29.500 §5.2.7.2).
+    pub const CONTENT_TYPE: &'static str = PROBLEM_JSON_CONTENT_TYPE;
+
     /// Build a minimal ProblemDetails carrying only the HTTP status; all
     /// optional fields start unset and `invalid_params` empty.
     pub fn new(status: StatusCode) -> Self {
@@ -188,6 +192,22 @@ impl ProblemDetails {
             invalid_params: Vec::new(),
             supported_features: None,
         }
+    }
+}
+
+/// Media type required for RFC 7807 §3 and 3GPP TS 29.500 §5.2.7.2
+/// `ProblemDetails` HTTP responses.
+pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
+
+impl axum::response::IntoResponse for ProblemDetails {
+    fn into_response(self) -> axum::response::Response {
+        let status = self.status;
+        let body = serde_json::to_vec(&self).unwrap_or_else(|_| b"{}".to_vec());
+        axum::response::Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_TYPE, PROBLEM_JSON_CONTENT_TYPE)
+            .body(axum::body::Body::from(body))
+            .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
     }
 }
 
@@ -204,4 +224,44 @@ where
 {
     let raw = u16::deserialize(deserializer)?;
     StatusCode::from_u16(raw).map_err(serde::de::Error::custom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn problem_details_into_response_emits_problem_json_content_type() {
+        let mut details = ProblemDetails::new(StatusCode::BAD_REQUEST);
+        details.cause = Some(CauseCode::new("MANDATORY_IE_MISSING").unwrap());
+        details.title = Some("Bad Request".into());
+        details.detail = Some("missing mandatory parameter".into());
+        details.invalid_params = vec![InvalidParam::new(
+            "target-nf-type",
+            Some("mandatory query parameter omitted".into()),
+        )];
+
+        let response = details.clone().into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+        assert_ne!(
+            response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let decoded: ProblemDetails = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, details);
+    }
 }

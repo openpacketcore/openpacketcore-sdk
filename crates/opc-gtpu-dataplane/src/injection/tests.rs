@@ -406,3 +406,82 @@ fn interface_constructor_refuses_unsupported_platforms() {
         Err(GtpuDownlinkInjectionError::UnsupportedPlatform)
     ));
 }
+
+#[test]
+fn ipv4_header_checksum_rejects_uncomputed_headers_and_accepts_ones_complement_zeroes() {
+    for contract in [
+        InjectionContract::RawIpv4,
+        InjectionContract::XfrmInterfaceIpv4,
+    ] {
+        let mut injector = injector();
+        injector.contract = contract;
+
+        // 1. An uncomputed (0x0000) checksum on an ordinary IPv4 header (whose
+        // non-checksum words do not sum to 0xFFFF) must be refused before send.
+        let mut uncomputed = packet(42, 0x4000, b"payload!").to_vec();
+        assert_ne!(&uncomputed[10..12], &[0, 0]);
+        uncomputed[10..12].fill(0);
+        let event = decapsulated(uncomputed.clone().into(), None);
+        assert_eq!(
+            injector.inject((&event).into()),
+            Err(GtpuDownlinkInjectionError::MalformedIpv4)
+        );
+
+        let batch = GtpuFragmentedDownlink::new(vec![uncomputed.into()], None, 576);
+        assert_eq!(
+            injector.inject((&batch).into()),
+            Err(GtpuDownlinkInjectionError::MalformedIpv4)
+        );
+
+        // 2. Option-bearing headers (IHL = 6..=15) validate the entire IHL * 4
+        // header checksum and reject single-bit option corruptions.
+        for ihl_words in 6_u8..=15 {
+            let hdr_len = usize::from(ihl_words) * 4;
+            let mut with_opts = vec![0x40 | ihl_words, 0x10];
+            let total_len = u16::try_from(hdr_len + 8).unwrap();
+            with_opts.extend_from_slice(&total_len.to_be_bytes());
+            with_opts.extend_from_slice(&[0x12, 0x34, 0x40, 0x00, 64, 17, 0, 0]);
+            with_opts.extend_from_slice(&[198, 51, 100, 7, 203, 0, 113, 7]);
+            with_opts.resize(hdr_len, 1); // NOP options
+            with_opts[hdr_len - 1] = 0; // End of Option List
+            let csum = internet_checksum(&with_opts[..hdr_len]);
+            with_opts[10..12].copy_from_slice(&csum.to_be_bytes());
+            with_opts.extend_from_slice(b"12345678");
+
+            let mut corrupted_opt = with_opts.clone();
+            corrupted_opt[20] ^= 0x02;
+            assert_eq!(
+                injector.inject((&decapsulated(corrupted_opt.into(), None)).into()),
+                Err(GtpuDownlinkInjectionError::MalformedIpv4)
+            );
+            assert_eq!(
+                injector.inject((&decapsulated(with_opts.into(), None)).into()),
+                Ok(1)
+            );
+        }
+
+        // 3. RFC 1071 / RFC 1624 §3: craft an IPv4 header whose non-checksum
+        // 16-bit words fold to 0xFFFF, so `internet_checksum` yields +0 (0x0000).
+        // Both +0 (0x0000) and -0 (0xFFFF) are valid ones'-complement zeroes.
+        let mut zero_csum_hdr = packet(0, 0x4000, b"abcdefgh").to_vec();
+        zero_csum_hdr[10..12].fill(0);
+        // With ID = 0 and checksum = 0, `internet_checksum` returns `~S` where `S`
+        // is the ones'-complement sum of the remaining words. Setting ID = `~S`
+        // makes the non-checksum sum `S + (~S) = 0xFFFF`!
+        let needed_id = internet_checksum(&zero_csum_hdr[..20]);
+        zero_csum_hdr[4..6].copy_from_slice(&needed_id.to_be_bytes());
+        assert_eq!(
+            internet_checksum(&zero_csum_hdr[..20]),
+            0x0000,
+            "computed checksum for 0xFFFF word sum is +0 (0x0000)"
+        );
+
+        let plus_zero = decapsulated(zero_csum_hdr.clone().into(), None);
+        assert_eq!(injector.inject((&plus_zero).into()), Ok(1));
+
+        let mut minus_zero_hdr = zero_csum_hdr;
+        minus_zero_hdr[10..12].copy_from_slice(&0xffff_u16.to_be_bytes());
+        let minus_zero = decapsulated(minus_zero_hdr.into(), None);
+        assert_eq!(injector.inject((&minus_zero).into()), Ok(1));
+    }
+}

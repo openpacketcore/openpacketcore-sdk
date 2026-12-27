@@ -908,6 +908,8 @@ impl SwmTerminationCause {
 pub struct SwmRoutingMessagePriority(u8);
 
 impl SwmRoutingMessagePriority {
+    pub(crate) const DEFAULT_PRIORITY_10: Self = Self(10);
+
     /// Construct a priority when `value` is in the assigned 0..=15 range.
     #[must_use]
     pub const fn new(value: u8) -> Option<Self> {

@@ -151,6 +151,11 @@ pub fn build_icmpv4_packet_too_big(
     if version_ihl >> 4 != 4 || ihl < 20 || invoking_packet.len() < ihl + 8 {
         return None;
     }
+    let total_len = usize::from(u16::from_be_bytes([invoking_packet[2], invoking_packet[3]]));
+    let datagram_len = invoking_packet.len().min(total_len);
+    if datagram_len < ihl + 8 {
+        return None;
+    }
     let quote = &invoking_packet[..ihl + 8];
 
     let total_length = u16::try_from(20 + 8 + quote.len()).ok()?;
@@ -223,7 +228,19 @@ pub fn build_icmpv6_packet_too_big(
     if invoking_packet.len() < 40 || invoking_packet[0] >> 4 != 6 {
         return None;
     }
-    let quote_len = invoking_packet.len().min(ICMPV6_MAX_QUOTE);
+    let payload_len = usize::from(u16::from_be_bytes([invoking_packet[4], invoking_packet[5]]));
+    // Bound against the IPv6 header's declared Payload Length so trailing L2
+    // link padding is never quoted, while preserving RFC 2675 Hop-by-Hop
+    // jumbograms (`Payload Length == 0` with `Next Header == 0`).
+    let declared_len = if payload_len == 0 && invoking_packet[6] == 0 {
+        invoking_packet.len()
+    } else {
+        40_usize.saturating_add(payload_len)
+    };
+    let quote_len = invoking_packet
+        .len()
+        .min(declared_len)
+        .min(ICMPV6_MAX_QUOTE);
 
     let mut packet = Vec::with_capacity(40 + 8 + quote_len);
     // Outer IPv6 header: version, payload length, next header 58, hop limit.
@@ -409,5 +426,108 @@ mod tests {
         let signal = GtpuPmtuSignal::Icmpv6PacketTooBig { inner_mtu: 1464 };
         assert!(build_icmpv6_packet_too_big(source, destination, signal, &[0x45; 40]).is_none());
         assert!(build_icmpv6_packet_too_big(source, destination, signal, &[0x60; 39]).is_none());
+    }
+
+    #[test]
+    fn icmpv4_ptb_bounds_quote_across_option_headers_and_excludes_l2_padding() {
+        let signal = GtpuPmtuSignal::Icmpv4FragmentationNeeded { inner_mtu: 1380 };
+        // RFC 792 / RFC 1812 §4.3.2.3: quote IHL * 4 + 8 octets across all valid
+        // header lengths 20..=60 (IHL 5..=15), keeping total IPv4 length <= 96 <= 576.
+        for ihl_words in 5_u8..=15 {
+            let ihl = usize::from(ihl_words) * 4;
+            let mut invoking = vec![0x40 | ihl_words, 0];
+            let total_len = u16::try_from(ihl + 64).unwrap();
+            invoking.extend_from_slice(&total_len.to_be_bytes());
+            invoking.extend_from_slice(&[0x12, 0x34, 0x40, 0x00, 64, 17, 0, 0]);
+            invoking.extend_from_slice(&UE.octets());
+            invoking.extend_from_slice(&[198, 51, 100, 7]);
+            // Pad IPv4 options (NOPs + EOL) to `ihl`, followed by recognizable payload.
+            invoking.resize(ihl, 1);
+            if ihl > 20 {
+                invoking[ihl - 1] = 0;
+            }
+            for byte in 0..64_u8 {
+                invoking.push(0xa0 + byte);
+            }
+            let hdr_csum = internet_checksum(&invoking[..ihl]);
+            invoking[10..12].copy_from_slice(&hdr_csum.to_be_bytes());
+
+            let packet = build_icmpv4_packet_too_big(TUNNEL_LOCAL, UE, signal, &invoking).unwrap();
+            assert_eq!(packet.len(), 20 + 8 + ihl + 8);
+            assert!(packet.len() <= 576);
+            assert_eq!(internet_checksum(&packet[..20]), 0);
+            assert_eq!(internet_checksum(&packet[20..]), 0);
+            assert_eq!(&packet[28..], &invoking[..ihl + 8]);
+        }
+
+        // L2 Ethernet minimum-frame trailer padding beyond IPv4 Total Length must
+        // never satisfy the 8-byte payload requirement or be quoted into ICMPv4.
+        for bad_total_len in [12_u16, 20, 24, 27] {
+            let mut padded = vec![0xee; 46];
+            padded[0] = 0x45;
+            padded[2..4].copy_from_slice(&bad_total_len.to_be_bytes());
+            padded[8] = 64;
+            padded[9] = 17;
+            assert!(
+                build_icmpv4_packet_too_big(TUNNEL_LOCAL, UE, signal, &padded).is_none(),
+                "total_len={bad_total_len} with L2 trailer padding must not quote padding bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn icmpv6_ptb_excludes_l2_padding_beyond_declared_payload_and_caps_at_1232() {
+        let signal = GtpuPmtuSignal::Icmpv6PacketTooBig { inner_mtu: 1280 };
+        let source: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let destination: Ipv6Addr = "2001:db8::2".parse().unwrap();
+
+        // A 140-octet IPv6 packet (Payload Length = 100) inside a 200-octet buffer
+        // with 60 octets of L2 trailer padding must quote only the 140 IPv6 octets.
+        let mut padded = vec![0x60, 0, 0, 0];
+        padded.extend_from_slice(&100_u16.to_be_bytes());
+        padded.extend_from_slice(&[17, 64]);
+        padded.extend_from_slice(&destination.octets());
+        padded.extend_from_slice(&source.octets());
+        padded.extend(std::iter::repeat_n(0x5a, 100));
+        padded.extend(std::iter::repeat_n(0xee, 60));
+        assert_eq!(padded.len(), 200);
+
+        let error = build_icmpv6_packet_too_big(source, destination, signal, &padded).unwrap();
+        assert_eq!(error.len(), 40 + 8 + 140);
+        assert_eq!(&error[48..], &padded[..140]);
+        assert!(!error[48..].contains(&0xee));
+
+        // RFC 4443 §2.4(c): exact boundary around the 1,232-octet quote ceiling
+        // (1,280-octet minimum IPv6 MTU minus 40-octet outer IPv6 and 8-octet ICMPv6).
+        for (invoking_len, expected_quote) in [
+            (1231_usize, 1231_usize),
+            (1232, 1232),
+            (1233, 1232),
+            (9000, 1232),
+        ] {
+            let payload_len = u16::try_from(invoking_len - 40).unwrap();
+            let mut invoking = vec![0x60, 0, 0, 0];
+            invoking.extend_from_slice(&payload_len.to_be_bytes());
+            invoking.extend_from_slice(&[17, 64]);
+            invoking.extend_from_slice(&destination.octets());
+            invoking.extend_from_slice(&source.octets());
+            invoking.extend((0..usize::from(payload_len)).map(|i| (i % 251) as u8));
+            invoking.extend(std::iter::repeat_n(0xee, 32));
+
+            let packet =
+                build_icmpv6_packet_too_big(source, destination, signal, &invoking).unwrap();
+            assert_eq!(packet.len(), 40 + 8 + expected_quote);
+            assert!(packet.len() <= 1280);
+            assert_eq!(&packet[48..], &invoking[..expected_quote]);
+
+            let outer_payload = u16::from_be_bytes([packet[4], packet[5]]);
+            let mut check = Vec::with_capacity(40 + usize::from(outer_payload));
+            check.extend_from_slice(&source.octets());
+            check.extend_from_slice(&destination.octets());
+            check.extend_from_slice(&u32::from(outer_payload).to_be_bytes());
+            check.extend_from_slice(&[0, 0, 0, 58]);
+            check.extend_from_slice(&packet[40..]);
+            assert_eq!(internet_checksum(&check), 0);
+        }
     }
 }

@@ -136,7 +136,7 @@ pub use injection::{
 pub use linux::{LinuxGtpuDataplaneBackend, LinuxGtpuDataplaneBackendConfig};
 pub use mock::{
     MockGtpuDataplaneBackend, MockOperation, MockPdpContextFault,
-    MockPdpContextReconciliationOperation,
+    MockPdpContextReconciliationOperation, MockSentControlDatagram,
 };
 pub use model::{
     CreateGtpDeviceEndpointSetRequest, CreateGtpDeviceRequest, CurrentEbpfGraphDrainProof,
@@ -227,6 +227,9 @@ pub use reassembly::{
     GtpuFragmentedDownlink, GtpuInnerFragmentRateLimit, GtpuPacketTooBigRateLimit,
     GtpuPacketTooBigSignal, GtpuReassemblyConsumer, GtpuReassemblyCounters, GtpuReassemblyDrop,
     GtpuReassemblyGraphIdentity, GtpuReassemblyOutcome, GtpuReassemblyPdr, GtpuReassemblySelector,
+    Ipv6ExpiredFragmentTrain, Ipv6FragmentReassembler, Ipv6FragmentReassemblyConfig,
+    Ipv6FragmentReassemblyCounters, Ipv6FragmentReassemblyError, Ipv6FragmentReassemblyKey,
+    Ipv6FragmentReassemblyOutcome, IPV6_FRAGMENT_REASSEMBLY_TIMEOUT,
 };
 pub use selector_namespace::GtpuSelectorNamespaceBootstrap;
 pub use selector_namespace::{

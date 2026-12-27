@@ -112,6 +112,12 @@ fn parse_timeout_hint(headers: &HeaderMap) -> Result<Option<Duration>, HeaderPar
         header: HEADER_DEADLINE_HINT_MS,
     })?;
 
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(HeaderParseError::InvalidValue {
+            header: HEADER_DEADLINE_HINT_MS,
+            reason: "deadline hint must be an integer millisecond value".into(),
+        });
+    }
     let millis = value
         .parse::<u64>()
         .map_err(|_| HeaderParseError::InvalidValue {

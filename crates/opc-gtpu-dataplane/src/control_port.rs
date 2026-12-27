@@ -18,24 +18,20 @@ pub use readiness::{GtpuControlQueue, GtpuControlReadiness, GtpuDownlinkReadines
 #[cfg(target_os = "linux")]
 pub(crate) mod socket_io;
 
-#[cfg(any(test, target_os = "linux"))]
-use std::sync::Arc;
 use std::{
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV6},
     num::NonZeroU32,
+    sync::Arc,
 };
 
 use bytes::Bytes;
 use opc_proto_gtpu::{
-    GtpuControlMessage, GtpuEchoResponse, GtpuErrorIndication, GtpuExtensionHeaderTypeList,
-    GtpuSupportedExtensionHeadersNotification, GTPU_MESSAGE_ECHO_REQUEST, GTPU_MESSAGE_G_PDU,
+    GtpuControlMessage, GtpuEchoResponse, GtpuErrorIndication, GtpuExtensionHeaderRecipient,
+    GtpuExtensionHeaderTypeList, GtpuMessage, GtpuSupportedExtensionHeadersNotification,
+    GTPU_MESSAGE_ECHO_REQUEST, GTPU_MESSAGE_G_PDU,
 };
-#[cfg(any(test, target_os = "linux"))]
-use opc_proto_gtpu::{GtpuExtensionHeaderRecipient, GtpuMessage};
-use opc_protocol::EncodeContext;
-#[cfg(any(test, target_os = "linux"))]
-use opc_protocol::{BorrowDecode, DecodeContext, UnknownIePolicy, ValidationLevel};
+use opc_protocol::{BorrowDecode, DecodeContext, EncodeContext, UnknownIePolicy, ValidationLevel};
 
 use crate::{DownlinkOuterProvenance, GTPU_PORT};
 
@@ -295,7 +291,23 @@ impl From<std::io::Error> for GtpuControlPortError {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn canonical_local_tuple(ip: IpAddr, port: u16, ifindex: u32) -> SocketAddr {
+    match ip {
+        IpAddr::V4(_) => SocketAddr::new(ip, port),
+        IpAddr::V6(ip) => SocketAddrV6::new(
+            ip,
+            port,
+            0,
+            if ip.is_unicast_link_local() {
+                ifindex
+            } else {
+                0
+            },
+        )
+        .into(),
+    }
+}
+
 pub(crate) fn echo_request_bytes(
     source: SocketAddr,
     peer: SocketAddr,
@@ -314,7 +326,7 @@ pub(crate) fn echo_request_bytes(
         .map_err(|_| GtpuControlPortError::Encoding)
 }
 
-fn unicast_tuple(tuple: SocketAddr) -> bool {
+pub(crate) fn unicast_tuple(tuple: SocketAddr) -> bool {
     !tuple.ip().is_unspecified()
         && !tuple.ip().is_multicast()
         && match tuple {
@@ -344,7 +356,6 @@ impl fmt::Debug for GtpuControlProvenance {
 }
 
 impl GtpuControlProvenance {
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn new(peer: SocketAddr, local: SocketAddr, ingress_ifindex: u32) -> Option<Self> {
         if peer.is_ipv4() != local.is_ipv4()
             || peer.ip().is_unspecified()
@@ -494,13 +505,11 @@ pub enum GtpuControlDatagramKind {
 pub struct GtpuControlDatagram {
     bytes: Bytes,
     provenance: GtpuControlProvenance,
-    #[cfg(any(test, target_os = "linux"))]
     socket_identity: Arc<()>,
     kind: GtpuControlDatagramKind,
     control: Option<GtpuControlMessage>,
     message_type: Option<u8>,
     teid: Option<NonZeroU32>,
-    #[cfg(any(target_os = "linux", test))]
     has_tpdu: bool,
 }
 
@@ -515,7 +524,6 @@ impl fmt::Debug for GtpuControlDatagram {
 }
 
 impl GtpuControlDatagram {
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn received(
         bytes: Bytes,
         provenance: impl Into<GtpuControlProvenance>,
@@ -529,7 +537,6 @@ impl GtpuControlDatagram {
             control: None,
             message_type: None,
             teid: None,
-            #[cfg(any(target_os = "linux", test))]
             has_tpdu: false,
         };
         // The network receiver ignores spare bits while retaining exact
@@ -561,10 +568,7 @@ impl GtpuControlDatagram {
         }
         if message.header.message_type == GTPU_MESSAGE_G_PDU {
             result.kind = GtpuControlDatagramKind::Gpdu;
-            #[cfg(any(target_os = "linux", test))]
-            {
-                result.has_tpdu = !message.payload.is_empty();
-            }
+            result.has_tpdu = !message.payload.is_empty();
         } else {
             match GtpuControlMessage::from_message(&message, ctx) {
                 Ok(control) => {
@@ -597,7 +601,6 @@ impl GtpuControlDatagram {
     }
 
     /// Nonzero TEID from the validated header, without a forwarding decision.
-    #[cfg(target_os = "linux")]
     pub(crate) const fn received_teid(&self) -> Option<NonZeroU32> {
         self.teid
     }
@@ -750,7 +753,6 @@ impl GtpuControlDatagram {
             bytes,
             source,
             peer,
-            #[cfg(any(test, target_os = "linux"))]
             socket_identity: self.socket_identity,
             received_length: self.bytes.len(),
         })
@@ -766,7 +768,6 @@ impl GtpuControlDatagram {
 /// planners (in particular `extension_notification`), while a structurally
 /// complete G-PDU is returned as an untouched unknown-tunnel observation.
 #[must_use]
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn downlink_event(datagram: GtpuControlDatagram) -> crate::GtpuDownlinkEvent {
     match datagram.kind() {
         GtpuControlDatagramKind::Gpdu => {
@@ -804,7 +805,6 @@ pub struct GtpuControlSendPlan {
     pub(crate) bytes: Bytes,
     pub(crate) source: SocketAddr,
     pub(crate) peer: SocketAddr,
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) socket_identity: Arc<()>,
     received_length: usize,
 }
