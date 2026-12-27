@@ -109,16 +109,18 @@ pub trait GtpuDataplaneBackend: Send + Sync + std::fmt::Debug {
     /// The eBPF backend also invalidates ports on failed attachment readback.
     /// Retry this open to bind fresh queues once the same live registration
     /// passes all checks; old handles and response plans remain invalid.
-    /// The eBPF implementation supports concrete IPv4 endpoints only. The
-    /// Linux kernel-GTP implementation exposes the retained userspace socket
-    /// of an ordinary (non-recoverable) creation: the kernel passes
-    /// non-G-PDUs and declined G-PDUs back to that socket. Stable PDP absence
-    /// is required for `UnknownTunnel`; declined known-TEID traffic is dropped.
-    /// Receipt does not authorize a tunnel or peer. A kernel-owned recoverable
-    /// attachment (no userspace descriptor) returns
+    /// The eBPF implementation supports concrete IPv4 and/or IPv6 endpoints.
+    /// The Linux kernel-GTP implementation exposes the retained IPv4 or IPv6
+    /// userspace socket of an ordinary (non-recoverable) creation: the kernel
+    /// passes non-G-PDUs and declined G-PDUs back to that socket. Stable PDP
+    /// absence is required for `UnknownTunnel`; declined known-TEID traffic is
+    /// dropped. Receipt does not authorize a tunnel or peer. A kernel-owned
+    /// recoverable attachment (no userspace descriptor) returns
     /// `UnsupportedFeature { feature: "gtpu_control_port_kernel_owned" }`.
-    /// Mock and unsupported adapters return the exact unsupported feature
-    /// below; no adapter binds a competing socket or simulates parity.
+    /// `MockGtpuDataplaneBackend` exposes a deterministic in-memory queue per
+    /// managed `UDP/2152` attachment without opening a socket, while
+    /// unattached backends and `UnsupportedGtpuDataplaneBackend` return the
+    /// exact unsupported feature below.
     async fn open_gtpu_control_port(
         &self,
         _device: &GtpDevice,

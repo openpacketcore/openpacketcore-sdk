@@ -142,12 +142,20 @@ impl SrvAnswer {
     }
 }
 
-/// RFC 1123 section 2.1: host labels admit leading digits, use ASCII LDH,
-/// and do not start/end with a hyphen. IP literals are not DNS host targets.
+/// RFC 1123 section 2.1 and RFC 3696 section 2: host labels admit leading
+/// digits, use ASCII LDH (1..=63 octets, 1..=253 octets total excluding a
+/// single trailing dot), do not start/end with a hyphen, and require at least
+/// one ASCII letter in the highest-level (rightmost) label so IP literals and
+/// all-numeric TLDs/dotted-decimal forms are never queried as DNS hostnames.
 pub(crate) fn valid_host(name: &str) -> bool {
-    let name = name.trim_end_matches('.');
+    let name = name.strip_suffix('.').unwrap_or(name);
     !name.is_empty()
+        && name.len() <= 253
         && name.parse::<IpAddr>().is_err()
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
         && name.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63

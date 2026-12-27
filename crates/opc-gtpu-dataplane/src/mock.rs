@@ -1,23 +1,72 @@
 //! Deterministic mock GTP-U dataplane backend for tests and offline development.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 
 use crate::backend::GtpuDataplaneBackend;
+use crate::control_port::{
+    canonical_local_tuple, downlink_event, echo_request_bytes, unicast_tuple, GtpuControlDatagram,
+    GtpuControlPort, GtpuControlPortError, GtpuControlProvenance, GtpuControlSendPlan,
+    GTPU_CONTROL_MAX_DATAGRAM,
+};
 use crate::error::GtpuError;
 use crate::model::{
-    classify_dual_selector_state, CreateGtpDeviceRequest, DualSelectorState, GtpAddressFamily,
-    GtpDevice, GtpPdpContext, GtpuCapability, GtpuProbe, PdpContextIndeterminateReason,
-    PdpContextInstallOutcome, PdpContextReadback, PdpContextReconciliationCapabilities,
-    PdpContextRemovalOutcome, PdpContextSelector, RemovePdpContextRequest,
+    classify_dual_selector_state, CreateGtpDeviceEndpointSetRequest, CreateGtpDeviceRequest,
+    DualSelectorState, GtpAddressFamily, GtpDevice, GtpPdpContext, GtpVersion, GtpuCapability,
+    GtpuLocalEndpointSet, GtpuProbe, PdpContextIndeterminateReason, PdpContextInstallOutcome,
+    PdpContextReadback, PdpContextReconciliationCapabilities, PdpContextRemovalOutcome,
+    PdpContextSelector, RemovePdpContextRequest, GTPU_PORT,
 };
+use crate::reassembly::{GtpuDownlinkDrop, GtpuDownlinkEvent};
 use crate::tft_classifier::{
     TftUplinkClassifier, TftUplinkClassifierReadback, TftUplinkClassifierReconcileOutcome,
     TftUplinkClassifierRemovalOutcome,
 };
+
+/// One outbound GTP-U control datagram accepted by [`MockGtpuDataplaneBackend`].
+///
+/// `Debug` redacts transport tuples and wire bytes so test diagnostics never
+/// print raw peer addresses, ports or TEIDs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MockSentControlDatagram {
+    source: SocketAddr,
+    destination: SocketAddr,
+    bytes: Bytes,
+}
+
+impl fmt::Debug for MockSentControlDatagram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockSentControlDatagram")
+            .field("length", &self.bytes.len())
+            .field("values", &"<redacted>")
+            .finish()
+    }
+}
+
+impl MockSentControlDatagram {
+    /// Concrete local source tuple (`UDP/2152`).
+    #[must_use]
+    pub const fn source(&self) -> SocketAddr {
+        self.source
+    }
+
+    /// Peer destination tuple.
+    #[must_use]
+    pub const fn destination(&self) -> SocketAddr {
+        self.destination
+    }
+
+    /// Exact encoded GTP-U control payload bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// Redaction-safe reconciliation fault injected into the deterministic mock.
 #[non_exhaustive]
@@ -143,6 +192,70 @@ impl fmt::Debug for MockGtpuDataplaneBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum MockBindAuthority {
+    Single {
+        bind_address: std::net::IpAddr,
+        bind_port: u16,
+    },
+    EndpointSet {
+        endpoints: GtpuLocalEndpointSet,
+        bind_port: u16,
+    },
+}
+
+impl MockBindAuthority {
+    const fn bind_port(self) -> u16 {
+        match self {
+            Self::Single { bind_port, .. } | Self::EndpointSet { bind_port, .. } => bind_port,
+        }
+    }
+
+    fn admits_local_tuple(self, local: SocketAddr, ifindex: u32) -> bool {
+        if local.port() != GTPU_PORT || !unicast_tuple(local) {
+            return false;
+        }
+        let expected = canonical_local_tuple(local.ip(), GTPU_PORT, ifindex);
+        if local != expected {
+            return false;
+        }
+        match self {
+            Self::Single {
+                bind_address,
+                bind_port,
+            } => {
+                bind_port == GTPU_PORT
+                    && local.is_ipv4() == bind_address.is_ipv4()
+                    && (bind_address.is_unspecified() || local.ip() == bind_address)
+            }
+            Self::EndpointSet {
+                endpoints,
+                bind_port,
+            } => {
+                bind_port == GTPU_PORT
+                    && match local.ip() {
+                        std::net::IpAddr::V4(v4) => endpoints.ipv4() == Some(v4),
+                        std::net::IpAddr::V6(v6) => endpoints.ipv6() == Some(v6),
+                    }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MockQueuedDatagram {
+    provenance: GtpuControlProvenance,
+    bytes: Bytes,
+}
+
+#[derive(Debug)]
+struct MockControlAttachment {
+    name: String,
+    authority: MockBindAuthority,
+    identity: Arc<()>,
+    rx_queue: VecDeque<MockQueuedDatagram>,
+}
+
 #[derive(Debug)]
 struct MockState {
     operations: Vec<MockOperation>,
@@ -151,6 +264,8 @@ struct MockState {
     failure: Option<GtpuError>,
     next_ifindex: u32,
     devices: BTreeMap<String, GtpDevice>,
+    control_attachments: BTreeMap<u32, MockControlAttachment>,
+    sent_control_datagrams: Vec<MockSentControlDatagram>,
     pdp_by_local: BTreeMap<MockLocalSelector, GtpPdpContext>,
     pdp_by_uplink: BTreeMap<MockUplinkSelector, GtpPdpContext>,
     pdp_fault: Option<MockPdpContextFault>,
@@ -179,6 +294,184 @@ enum MockSelectorKey {
     Uplink(MockUplinkSelector),
 }
 
+struct MockControlPort {
+    state: Weak<Mutex<MockState>>,
+    ifindex: u32,
+    identity: Arc<()>,
+}
+
+impl fmt::Debug for MockControlPort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MockGtpuControlPort(<redacted>)")
+    }
+}
+
+impl MockControlPort {
+    fn with_state<T>(
+        &self,
+        operation: impl FnOnce(&mut MockState) -> Result<T, GtpuControlPortError>,
+    ) -> Result<T, GtpuControlPortError> {
+        let state_arc = self
+            .state
+            .upgrade()
+            .ok_or(GtpuControlPortError::Unavailable)?;
+        let mut state = state_arc
+            .lock()
+            .map_err(|_| GtpuControlPortError::Unavailable)?;
+        let live = state
+            .control_attachments
+            .get(&self.ifindex)
+            .is_some_and(|attachment| Arc::ptr_eq(&self.identity, &attachment.identity));
+        if !live {
+            return Err(GtpuControlPortError::Unavailable);
+        }
+        operation(&mut state)
+    }
+}
+
+impl GtpuControlPort for MockControlPort {
+    fn try_receive_datagram(
+        &self,
+        maximum_bytes: usize,
+    ) -> Result<Option<GtpuControlDatagram>, GtpuControlPortError> {
+        if !(8..=GTPU_CONTROL_MAX_DATAGRAM).contains(&maximum_bytes) {
+            return Err(GtpuControlPortError::InvalidLimits);
+        }
+        self.with_state(|state| {
+            let attachment = state
+                .control_attachments
+                .get_mut(&self.ifindex)
+                .ok_or(GtpuControlPortError::Unavailable)?;
+            let Some(queued) = attachment.rx_queue.pop_front() else {
+                return Ok(None);
+            };
+            if queued.bytes.len() > maximum_bytes {
+                return Err(GtpuControlPortError::Io {
+                    kind: std::io::ErrorKind::InvalidData,
+                });
+            }
+            Ok(Some(GtpuControlDatagram::received(
+                queued.bytes,
+                queued.provenance,
+                Arc::clone(&self.identity),
+            )))
+        })
+    }
+
+    fn send_control_response(
+        &self,
+        plan: GtpuControlSendPlan,
+    ) -> Result<usize, GtpuControlPortError> {
+        if !Arc::ptr_eq(&plan.socket_identity, &self.identity) {
+            return Err(GtpuControlPortError::SocketMismatch);
+        }
+        self.with_state(|state| {
+            let attachment = state
+                .control_attachments
+                .get(&self.ifindex)
+                .ok_or(GtpuControlPortError::Unavailable)?;
+            if !attachment
+                .authority
+                .admits_local_tuple(plan.source, self.ifindex)
+            {
+                return Err(GtpuControlPortError::InvalidTuple);
+            }
+            let written = plan.bytes.len();
+            state.sent_control_datagrams.push(MockSentControlDatagram {
+                source: plan.source,
+                destination: plan.peer,
+                bytes: plan.bytes,
+            });
+            Ok(written)
+        })
+    }
+
+    fn send_echo_request(
+        &self,
+        source: SocketAddr,
+        peer: SocketAddr,
+        sequence: u16,
+    ) -> Result<usize, GtpuControlPortError> {
+        self.with_state(|state| {
+            let attachment = state
+                .control_attachments
+                .get(&self.ifindex)
+                .ok_or(GtpuControlPortError::Unavailable)?;
+            if !attachment
+                .authority
+                .admits_local_tuple(source, self.ifindex)
+            {
+                return Err(GtpuControlPortError::InvalidTuple);
+            }
+            let bytes = echo_request_bytes(source, peer, sequence)?;
+            let written = bytes.len();
+            state.sent_control_datagrams.push(MockSentControlDatagram {
+                source,
+                destination: peer,
+                bytes,
+            });
+            Ok(written)
+        })
+    }
+
+    fn try_receive_downlink(
+        &self,
+        maximum_bytes: usize,
+    ) -> Result<Option<GtpuDownlinkEvent>, GtpuControlPortError> {
+        if !(8..=GTPU_CONTROL_MAX_DATAGRAM).contains(&maximum_bytes) {
+            return Err(GtpuControlPortError::InvalidLimits);
+        }
+        self.with_state(|state| {
+            let attachment = state
+                .control_attachments
+                .get_mut(&self.ifindex)
+                .ok_or(GtpuControlPortError::Unavailable)?;
+            let Some(queued) = attachment.rx_queue.pop_front() else {
+                return Ok(None);
+            };
+            if queued.bytes.len() > maximum_bytes {
+                return Err(GtpuControlPortError::Io {
+                    kind: std::io::ErrorKind::InvalidData,
+                });
+            }
+            let datagram = GtpuControlDatagram::received(
+                queued.bytes,
+                queued.provenance,
+                Arc::clone(&self.identity),
+            );
+            let event = downlink_event(datagram);
+            let GtpuDownlinkEvent::UnknownTunnel(datagram) = event else {
+                return Ok(Some(event));
+            };
+            if state.pdp_fault.is_some() {
+                return Ok(Some(GtpuDownlinkEvent::Dropped(
+                    GtpuDownlinkDrop::StateUnavailable,
+                )));
+            }
+            let teid = datagram
+                .received_teid()
+                .ok_or(GtpuControlPortError::Unavailable)?
+                .get();
+            let absent = [GtpAddressFamily::Ipv4, GtpAddressFamily::Ipv6]
+                .into_iter()
+                .all(|family| {
+                    let key = MockLocalSelector {
+                        link_ifindex: self.ifindex,
+                        version: MockGtpuDataplaneBackend::version_key(GtpVersion::V1),
+                        family: MockGtpuDataplaneBackend::family_key(family),
+                        local_teid: teid,
+                    };
+                    !state.pdp_by_local.contains_key(&key)
+                });
+            Ok(Some(if absent {
+                GtpuDownlinkEvent::UnknownTunnel(datagram)
+            } else {
+                GtpuDownlinkEvent::Dropped(GtpuDownlinkDrop::DestinationMismatch)
+            }))
+        })
+    }
+}
+
 impl MockGtpuDataplaneBackend {
     /// Create a mock backend that reports itself as a dry-run/mock probe.
     #[must_use]
@@ -197,6 +490,8 @@ impl MockGtpuDataplaneBackend {
                 failure: None,
                 next_ifindex: 1,
                 devices: BTreeMap::new(),
+                control_attachments: BTreeMap::new(),
+                sent_control_datagrams: Vec::new(),
                 pdp_by_local: BTreeMap::new(),
                 pdp_by_uplink: BTreeMap::new(),
                 pdp_fault: None,
@@ -281,6 +576,70 @@ impl MockGtpuDataplaneBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.pdp_fault = fault;
+    }
+
+    /// Enqueue one inbound UDP/2152 datagram on a managed mock attachment's
+    /// shared control receive queue.
+    ///
+    /// # Errors
+    /// Returns [`GtpuControlPortError::Unavailable`] if `device` is not
+    /// currently managed, [`GtpuControlPortError::Unsupported`] if its bound
+    /// port is not `2152`, or [`GtpuControlPortError::InvalidTuple`] if `peer`
+    /// or `local` fails canonical tuple or endpoint-binding validation.
+    pub fn enqueue_control_datagram(
+        &self,
+        device: &GtpDevice,
+        peer: SocketAddr,
+        local: SocketAddr,
+        payload: impl Into<Bytes>,
+    ) -> Result<(), GtpuControlPortError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let attachment = state
+            .control_attachments
+            .get_mut(&device.ifindex)
+            .filter(|attachment| attachment.name == device.name)
+            .ok_or(GtpuControlPortError::Unavailable)?;
+        if attachment.authority.bind_port() != GTPU_PORT {
+            return Err(GtpuControlPortError::Unsupported);
+        }
+        if peer.port() == 0
+            || !unicast_tuple(peer)
+            || !attachment
+                .authority
+                .admits_local_tuple(local, device.ifindex)
+        {
+            return Err(GtpuControlPortError::InvalidTuple);
+        }
+        let provenance = GtpuControlProvenance::new(peer, local, device.ifindex)
+            .ok_or(GtpuControlPortError::InvalidTuple)?;
+        attachment.rx_queue.push_back(MockQueuedDatagram {
+            provenance,
+            bytes: payload.into(),
+        });
+        Ok(())
+    }
+
+    /// Snapshot outbound control datagrams sent through mock control ports.
+    #[must_use]
+    pub fn sent_control_datagrams(&self) -> Vec<MockSentControlDatagram> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.sent_control_datagrams.clone()
+    }
+
+    /// Drain and return outbound control datagrams sent through mock control ports.
+    #[must_use]
+    pub fn take_sent_control_datagrams(&self) -> Vec<MockSentControlDatagram> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut state.sent_control_datagrams)
     }
 
     fn check_failure(state: &MockState) -> Result<(), GtpuError> {
@@ -494,6 +853,35 @@ impl Default for MockGtpuDataplaneBackend {
 
 #[async_trait]
 impl GtpuDataplaneBackend for MockGtpuDataplaneBackend {
+    async fn open_gtpu_control_port(
+        &self,
+        device: &GtpDevice,
+    ) -> Result<Arc<dyn GtpuControlPort>, GtpuError> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_failure(&state)?;
+        let Some(attachment) = state.control_attachments.get(&device.ifindex) else {
+            return Err(GtpuError::UnsupportedFeature {
+                feature: "gtpu_control_port",
+            });
+        };
+        if attachment.name != device.name {
+            return Err(GtpuError::NotFound);
+        }
+        if attachment.authority.bind_port() != GTPU_PORT {
+            return Err(GtpuError::UnsupportedFeature {
+                feature: "gtpu_control_port_port",
+            });
+        }
+        Ok(Arc::new(MockControlPort {
+            state: Arc::downgrade(&self.state),
+            ifindex: device.ifindex,
+            identity: Arc::clone(&attachment.identity),
+        }))
+    }
+
     fn tft_uplink_classification_capability(&self) -> GtpuCapability {
         let state = self
             .state
@@ -632,10 +1020,73 @@ impl GtpuDataplaneBackend for MockGtpuDataplaneBackend {
         state.operations.push(MockOperation::CreateDevice {
             request: request.clone(),
         });
+        let authority = MockBindAuthority::Single {
+            bind_address: request.bind_address,
+            bind_port: request.bind_port,
+        };
         let device = GtpDevice {
             name: request.name,
             ifindex,
         };
+        state.control_attachments.insert(
+            ifindex,
+            MockControlAttachment {
+                name: device.name.clone(),
+                authority,
+                identity: Arc::new(()),
+                rx_queue: VecDeque::new(),
+            },
+        );
+        state.devices.insert(device.name.clone(), device.clone());
+        Ok(device)
+    }
+
+    async fn create_device_with_endpoints(
+        &self,
+        request: CreateGtpDeviceEndpointSetRequest,
+    ) -> Result<GtpDevice, GtpuError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_failure(&state)?;
+        let inner = request.device();
+        if inner.name.is_empty() {
+            return Err(GtpuError::invalid_config(
+                "device.name",
+                "name must be nonempty",
+            ));
+        }
+        if inner.uplink_mtu_policy.is_some() {
+            return Err(GtpuError::UnsupportedFeature {
+                feature: "uplink_pmtu_enforcement",
+            });
+        }
+        if state.devices.contains_key(&inner.name) {
+            return Err(GtpuError::AlreadyExists);
+        }
+        let ifindex = state.next_ifindex;
+        state.next_ifindex = state.next_ifindex.saturating_add(1).max(1);
+        state.operations.push(MockOperation::CreateDevice {
+            request: inner.clone(),
+        });
+        let authority = MockBindAuthority::EndpointSet {
+            endpoints: request.local_endpoints(),
+            bind_port: inner.bind_port,
+        };
+        let device = GtpDevice {
+            name: inner.name.clone(),
+            ifindex,
+        };
+        state.control_attachments.insert(
+            ifindex,
+            MockControlAttachment {
+                name: device.name.clone(),
+                authority,
+                identity: Arc::new(()),
+                rx_queue: VecDeque::new(),
+            },
+        );
         state.devices.insert(device.name.clone(), device.clone());
         Ok(device)
     }
@@ -668,6 +1119,7 @@ impl GtpuDataplaneBackend for MockGtpuDataplaneBackend {
             return Err(GtpuError::NotFound);
         }
         state.devices.remove(&device.name);
+        state.control_attachments.remove(&device.ifindex);
         state
             .pdp_by_local
             .retain(|selector, _| selector.link_ifindex != device.ifindex);
