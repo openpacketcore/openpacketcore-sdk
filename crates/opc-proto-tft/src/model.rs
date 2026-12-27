@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use opc_protocol::AllocationBudget;
 
-use crate::{TftError, TftErrorKind};
+use crate::{TftError, TftErrorKind, TftProtocolCause};
 
 /// Minimum length of a TS 24.008 TFT value part (octet 3 only).
 pub const TFT_MIN_VALUE_LEN: usize = 1;
@@ -238,7 +238,8 @@ impl fmt::Debug for Ipv6FlowLabel {
 pub struct VlanIdentifier(u16);
 
 impl VlanIdentifier {
-    /// Construct a VLAN identifier in the inclusive range 0 through 4095.
+    /// Construct a VLAN identifier in the inclusive TS 24.008 §10.5.6.12 12-bit
+    /// wire range 0 through 4095 (`0x000..=0xfff`).
     pub fn new(value: u16) -> Result<Self, TftError> {
         if value > 0x0fff {
             return Err(TftErrorKind::InvalidVlanIdentifier { value }.into());
@@ -249,6 +250,27 @@ impl VlanIdentifier {
     /// Return the 12-bit identifier.
     pub const fn value(self) -> u16 {
         self.0
+    }
+
+    /// Return `true` when this VID is `0` (`0x000`, IEEE 802.1Q Table 9-2
+    /// priority-tagged frame carrying no VLAN identification).
+    #[must_use]
+    pub const fn is_priority_tagged(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Return `true` when this VID is `4095` (`0xfff`, IEEE 802.1Q Table 9-2
+    /// implementation-reserved value).
+    #[must_use]
+    pub const fn is_ieee8021q_reserved(self) -> bool {
+        self.0 == 0x0fff
+    }
+
+    /// Return `true` when this VID is an assignable IEEE 802.1Q VLAN ID
+    /// (`1..=4094`, excluding priority-tagged `0` and reserved `4095`).
+    #[must_use]
+    pub const fn is_assignable_vlan_id(self) -> bool {
+        self.0 >= 1 && self.0 < 0x0fff
     }
 }
 
@@ -1172,6 +1194,91 @@ impl TrafficFlowTemplate {
     /// Uninterpreted contents present only for `Ignore this IE`.
     pub fn ignored_contents(&self) -> &[u8] {
         &self.ignored_contents
+    }
+
+    /// Return `true` when this TFT carries at least one full packet filter
+    /// applicable to uplink traffic (`UplinkOnly`, `Bidirectional`, or
+    /// `PreRelease7`).
+    #[must_use]
+    pub fn has_uplink_applicable_filter(&self) -> bool {
+        self.packet_filters.filters().is_some_and(|filters| {
+            filters.iter().any(|filter| {
+                matches!(
+                    filter.direction(),
+                    PacketFilterDirection::UplinkOnly
+                        | PacketFilterDirection::Bidirectional
+                        | PacketFilterDirection::PreRelease7
+                )
+            })
+        })
+    }
+
+    /// Validate dedicated-bearer activation TFT semantics per TS 24.008
+    /// §6.1.3.3.4 / TS 24.301 §6.4.2.4:
+    /// - Operation other than `CreateNew` fails with
+    ///   [`TftProtocolCause::SemanticErrorInTftOperation`] (`#41`).
+    /// - A `CreateNew` TFT without any uplink-applicable packet filter fails
+    ///   with [`TftProtocolCause::SemanticErrorsInPacketFilters`] (`#44`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TftProtocolCause`] when the activation semantics are violated.
+    pub fn validate_for_bearer_activation(&self) -> Result<(), TftProtocolCause> {
+        if self.operation != TftOperation::CreateNew {
+            return Err(TftProtocolCause::SemanticErrorInTftOperation);
+        }
+        if !self.has_uplink_applicable_filter() {
+            return Err(TftProtocolCause::SemanticErrorsInPacketFilters);
+        }
+        Ok(())
+    }
+
+    /// Validate bearer-modification TFT operation semantics against installed
+    /// bearer state per TS 24.008 §6.1.3.3.4(a) / TS 24.301 §6.4.3.4(a).
+    ///
+    /// - `CreateNew` when `has_existing_tft` is `true` returns
+    ///   [`TftProtocolCause::SemanticErrorInTftOperation`] (`#41`).
+    /// - `AddPacketFilters`, `ReplacePacketFilters`, `DeletePacketFilters`, or
+    ///   `DeleteExisting` when `has_existing_tft` is `false` returns
+    ///   [`TftProtocolCause::SemanticErrorInTftOperation`] (`#41`).
+    /// - `DeleteExisting` on a dedicated bearer (`is_dedicated_bearer == true`)
+    ///   returns [`TftProtocolCause::SemanticErrorInTftOperation`] (`#41`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TftProtocolCause::SemanticErrorInTftOperation`] when the
+    /// operation conflicts with the bearer's installed TFT state.
+    pub const fn validate_for_bearer_modification(
+        &self,
+        has_existing_tft: bool,
+        is_dedicated_bearer: bool,
+    ) -> Result<(), TftProtocolCause> {
+        match self.operation {
+            TftOperation::Ignore | TftOperation::NoOperation => Ok(()),
+            TftOperation::CreateNew => {
+                if has_existing_tft {
+                    Err(TftProtocolCause::SemanticErrorInTftOperation)
+                } else {
+                    Ok(())
+                }
+            }
+            TftOperation::AddPacketFilters
+            | TftOperation::ReplacePacketFilters
+            | TftOperation::DeletePacketFilters => {
+                if has_existing_tft {
+                    Ok(())
+                } else {
+                    Err(TftProtocolCause::SemanticErrorInTftOperation)
+                }
+            }
+            TftOperation::DeleteExisting => {
+                if !has_existing_tft || is_dedicated_bearer {
+                    Err(TftProtocolCause::SemanticErrorInTftOperation)
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<(), TftError> {

@@ -1338,3 +1338,146 @@ impl fmt::Display for PcoDecodeError {
 }
 
 impl Error for PcoDecodeError {}
+
+/// Validation error while encoding network-to-MS PCO contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcoEncodeError {
+    /// IPCP DNS server addresses are configured, so an echoed RFC 1661
+    /// Identifier is required to emit a `Configure-Nak`.
+    MissingIpcpIdentifier,
+    /// An IPCP `Configure-Nak` DNS server address cannot be `0.0.0.0`
+    /// (`[0; 4]` is the RFC 1877 request sentinel, not an assigned server).
+    AllZeroIpcpDnsAddress,
+    /// An IPv4 Link MTU below the RFC 791 68-octet minimum cannot be emitted.
+    Ipv4LinkMtuBelowMinimum,
+    /// Total length-delimited units exceed [`PCO_MAX_CONTAINERS`].
+    TooManyContainers,
+}
+
+impl PcoEncodeError {
+    /// Return a stable, payload-free diagnostic code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingIpcpIdentifier => "pco_encode_missing_ipcp_identifier",
+            Self::AllZeroIpcpDnsAddress => "pco_encode_all_zero_ipcp_dns_address",
+            Self::Ipv4LinkMtuBelowMinimum => "pco_encode_ipv4_link_mtu_below_minimum",
+            Self::TooManyContainers => "pco_encode_too_many_containers",
+        }
+    }
+}
+
+impl fmt::Display for PcoEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Error for PcoEncodeError {}
+
+impl PcoAddressConfiguration {
+    /// Encode canonical network-to-MS PCO contents (TS 24.008 §10.5.6.3),
+    /// including an RFC 1332 / RFC 1877 IPCP `Configure-Nak` (`0x8021`, Code 3)
+    /// for Primary DNS (`0x81`) and/or Secondary DNS (`0x83`) when present.
+    ///
+    /// Per TS 24.008 §10.5.6.3, the `0x8021` IPCP unit is emitted in the
+    /// configuration protocol options list (`octets 4..w`) ahead of all
+    /// additional-parameter containers (`0x0001`, `0x0003`, `0x000c`, `0x000d`,
+    /// `0x0010` in `octets w+1..z`). When no address or link MTU is present,
+    /// returns an empty vector so callers can omit the outer PCO/APCO IE.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PcoEncodeError`] if an IPCP DNS address is configured without
+    /// `ipcp_nak_identifier`, if an IPCP DNS address is `0.0.0.0`, if
+    /// `ipv4_link_mtu` is below the RFC 791 68-octet minimum, or if the unit
+    /// count exceeds [`PCO_MAX_CONTAINERS`].
+    pub fn encode_network_contents(
+        &self,
+        ipcp_nak_identifier: Option<u8>,
+    ) -> Result<Vec<u8>, PcoEncodeError> {
+        let has_ipcp = self.ipcp_primary_dns.is_some() || self.ipcp_secondary_dns.is_some();
+        if self.is_empty() && self.ipv4_link_mtu.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let ipcp_id = if has_ipcp {
+            let id = ipcp_nak_identifier.ok_or(PcoEncodeError::MissingIpcpIdentifier)?;
+            if self.ipcp_primary_dns == Some([0; 4]) || self.ipcp_secondary_dns == Some([0; 4]) {
+                return Err(PcoEncodeError::AllZeroIpcpDnsAddress);
+            }
+            Some(id)
+        } else {
+            None
+        };
+
+        if let Some(mtu) = self.ipv4_link_mtu {
+            if mtu < MIN_IPV4_LINK_MTU {
+                return Err(PcoEncodeError::Ipv4LinkMtuBelowMinimum);
+            }
+        }
+
+        let unit_count = usize::from(has_ipcp)
+            .saturating_add(self.p_cscf_ipv6.len())
+            .saturating_add(self.dns_server_ipv6.len())
+            .saturating_add(self.p_cscf_ipv4.len())
+            .saturating_add(self.dns_server_ipv4.len())
+            .saturating_add(usize::from(self.ipv4_link_mtu.is_some()));
+        if unit_count > PCO_MAX_CONTAINERS {
+            return Err(PcoEncodeError::TooManyContainers);
+        }
+
+        let mut encoded = Vec::new();
+        encoded.push(PCO_HEADER_PPP_FOR_IP_PDN);
+
+        if let Some(identifier) = ipcp_id {
+            let option_bytes = (u8::from(self.ipcp_primary_dns.is_some())
+                + u8::from(self.ipcp_secondary_dns.is_some()))
+                * IPCP_DNS_OPTION_LEN;
+            let ipcp_len = IPCP_HEADER_LEN + option_bytes;
+            encoded.extend_from_slice(&PCO_PROTOCOL_IPCP.to_be_bytes());
+            encoded.push(ipcp_len);
+            encoded.push(IPCP_CODE_CONFIGURE_NAK);
+            encoded.push(identifier);
+            encoded.extend_from_slice(&u16::from(ipcp_len).to_be_bytes());
+            if let Some(primary) = self.ipcp_primary_dns {
+                encoded.push(IPCP_OPTION_PRIMARY_DNS);
+                encoded.push(IPCP_DNS_OPTION_LEN);
+                encoded.extend_from_slice(&primary);
+            }
+            if let Some(secondary) = self.ipcp_secondary_dns {
+                encoded.push(IPCP_OPTION_SECONDARY_DNS);
+                encoded.push(IPCP_DNS_OPTION_LEN);
+                encoded.extend_from_slice(&secondary);
+            }
+        }
+
+        for addr in &self.p_cscf_ipv6 {
+            encode_valued_container(&mut encoded, PCO_CONTAINER_P_CSCF_IPV6, addr);
+        }
+        for addr in &self.dns_server_ipv6 {
+            encode_valued_container(&mut encoded, PCO_CONTAINER_DNS_SERVER_IPV6, addr);
+        }
+        for addr in &self.p_cscf_ipv4 {
+            encode_valued_container(&mut encoded, PCO_CONTAINER_P_CSCF_IPV4, addr);
+        }
+        for addr in &self.dns_server_ipv4 {
+            encode_valued_container(&mut encoded, PCO_CONTAINER_DNS_SERVER_IPV4, addr);
+        }
+        if let Some(mtu) = self.ipv4_link_mtu {
+            encode_valued_container(
+                &mut encoded,
+                PCO_CONTAINER_IPV4_LINK_MTU,
+                &mtu.to_be_bytes(),
+            );
+        }
+
+        Ok(encoded)
+    }
+}
+
+fn encode_valued_container(encoded: &mut Vec<u8>, identifier: u16, contents: &[u8]) {
+    encoded.extend_from_slice(&identifier.to_be_bytes());
+    encoded.push(contents.len() as u8);
+    encoded.extend_from_slice(contents);
+}

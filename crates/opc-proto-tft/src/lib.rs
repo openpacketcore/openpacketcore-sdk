@@ -24,7 +24,7 @@ mod codec;
 mod error;
 mod model;
 
-pub use error::{TftError, TftErrorKind};
+pub use error::{TftError, TftErrorKind, TftProtocolCause};
 pub use model::{
     AuthorizationToken, FlowIdentifier, Ipv6AddressPrefix, Ipv6FlowLabel, PacketFilter,
     PacketFilterComponent, PacketFilterComponentKind, PacketFilterDirection,

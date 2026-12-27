@@ -144,7 +144,9 @@ Downstream exhaustive enum matches must handle the added variants.
   `NasSecurityError::UnsupportedAlgorithm` for unimplemented identifiers.
 - Mandatory ngKSI decoded and raw-preserved.
 - Mandatory replayed UE security capability LV decoded and raw-preserved;
-  zero-length capabilities and truncated LV values are rejected.
+  values shorter than the mandatory 2-octet `5G-EA`/`5G-IA` prefix (§9.11.3.54)
+  and truncated LV values are rejected. `UeSecurityCapability` provides typed
+  `5G-EA0..7` / `5G-IA0..7` (and optional `EEA`/`EIA`) bitmap inspection.
 - Its own table registers all 7 optional elements and preserves their bytes.
 
 #### 5.4 Security Mode Complete (§8.2.26)

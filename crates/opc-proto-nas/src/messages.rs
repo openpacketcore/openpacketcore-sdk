@@ -164,6 +164,121 @@ impl SelectedNasSecurityAlgorithms {
     }
 }
 
+/// Typed 5GS UE security capability IE value (TS 24.501 §9.11.3.54; TS 33.501 §5.1.3.2).
+///
+/// The first two value octets are mandatory and carry the `5G-EA0..7` encryption
+/// bitmap (bits 8..1) and `5G-IA0..7` integrity bitmap (bits 8..1). When EPS
+/// security capabilities are included, octets 3 and 4 (`EEA0..7` and `EIA0..7`)
+/// must appear together. Additional spare octets beyond octet 4 are ignored on
+/// receive per TS 24.501 §9.11.3.54 / TS 24.007 §11.4.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UeSecurityCapability {
+    ea_octet: u8,
+    ia_octet: u8,
+    eps_capabilities: Option<(u8, u8)>,
+}
+
+impl UeSecurityCapability {
+    /// Construct a 5G-only UE security capability from its mandatory `5G-EA`
+    /// and `5G-IA` bitmaps.
+    #[must_use]
+    pub const fn new(ea_octet: u8, ia_octet: u8) -> Self {
+        Self {
+            ea_octet,
+            ia_octet,
+            eps_capabilities: None,
+        }
+    }
+
+    /// Attach optional EPS `EEA0..7` and `EIA0..7` capability bitmaps.
+    #[must_use]
+    pub const fn with_eps_capabilities(mut self, eea_octet: u8, eia_octet: u8) -> Self {
+        self.eps_capabilities = Some((eea_octet, eia_octet));
+        self
+    }
+
+    /// Decode a `UE security capability` value (after IEI/length framing is stripped).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if fewer than two value octets are present or if an odd
+    /// three-octet value includes `EEA` without `EIA` (TS 24.501 §9.11.3.54).
+    pub fn decode_value(value: &[u8]) -> Result<Self, DecodeError> {
+        if value.len() < 2 {
+            return Err(DecodeError::new(
+                DecodeErrorCode::Structural {
+                    reason: "UE security capability requires at least two value octets",
+                },
+                0,
+            )
+            .with_spec_ref(message_spec_ref("9.11.3.54")));
+        }
+        if value.len() == 3 {
+            return Err(DecodeError::new(
+                DecodeErrorCode::Structural {
+                    reason: "UE security capability EPS EEA octet requires accompanying EIA octet",
+                },
+                2,
+            )
+            .with_spec_ref(message_spec_ref("9.11.3.54")));
+        }
+        let eps_capabilities = (value.len() >= 4).then(|| (value[2], value[3]));
+        Ok(Self {
+            ea_octet: value[0],
+            ia_octet: value[1],
+            eps_capabilities,
+        })
+    }
+
+    /// Encode canonical value octets (2 octets for 5G-only, 4 octets with EPS).
+    #[must_use]
+    pub fn encode_value(self) -> Vec<u8> {
+        match self.eps_capabilities {
+            Some((eea, eia)) => vec![self.ea_octet, self.ia_octet, eea, eia],
+            None => vec![self.ea_octet, self.ia_octet],
+        }
+    }
+
+    /// Raw `5G-EA0..7` bitmap octet (`5G-EA0` is bit 8 / `0x80`).
+    #[must_use]
+    pub const fn ea_octet(self) -> u8 {
+        self.ea_octet
+    }
+
+    /// Raw `5G-IA0..7` bitmap octet (`5G-IA0` is bit 8 / `0x80`).
+    #[must_use]
+    pub const fn ia_octet(self) -> u8 {
+        self.ia_octet
+    }
+
+    /// Optional EPS `(EEA, EIA)` bitmap octets when present.
+    #[must_use]
+    pub const fn eps_capabilities(self) -> Option<(u8, u8)> {
+        self.eps_capabilities
+    }
+
+    /// Return `true` when the UE advertises support for `algorithm`.
+    #[must_use]
+    pub const fn supports_ciphering(self, algorithm: NasCipheringAlgorithm) -> bool {
+        let bit = 7 - (algorithm as u8);
+        (self.ea_octet & (1u8 << bit)) != 0
+    }
+
+    /// Return `true` when the UE advertises support for `algorithm`.
+    #[must_use]
+    pub const fn supports_integrity(self, algorithm: NasIntegrityAlgorithm) -> bool {
+        let bit = 7 - (algorithm as u8);
+        (self.ia_octet & (1u8 << bit)) != 0
+    }
+
+    /// Return `true` when both `selected.ciphering` and `selected.integrity`
+    /// are advertised by this UE security capability.
+    #[must_use]
+    pub const fn supports_selected(self, selected: SelectedNasSecurityAlgorithms) -> bool {
+        self.supports_ciphering(selected.ciphering) && self.supports_integrity(selected.integrity)
+    }
+}
+
 /// Raw-preserved NAS message body.
 ///
 /// Debug output redacts the bytes, which may carry authentication material.
@@ -235,6 +350,18 @@ pub struct SecurityModeCommand {
 }
 
 impl SecurityModeCommand {
+    /// Parse [`Self::replayed_ue_security_capability`] into a typed
+    /// [`UeSecurityCapability`] (TS 24.501 §9.11.3.54).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] if the retained bytes violate §9.11.3.54.
+    pub fn parsed_replayed_ue_security_capability(
+        &self,
+    ) -> Result<UeSecurityCapability, DecodeError> {
+        UeSecurityCapability::decode_value(&self.replayed_ue_security_capability)
+    }
+
     /// Decode a Security Mode Command from its body bytes.
     pub fn decode_body(input: &[u8], ctx: DecodeContext) -> DecodeResult<'_, Self> {
         if input.len() > ctx.max_message_len {
@@ -253,10 +380,10 @@ impl SecurityModeCommand {
             no_key_available: (raw_ng_ksi & 0x08) != 0,
         };
         let capability_len = usize::from(input[2]);
-        if capability_len == 0 {
+        if capability_len < 2 {
             return Err(DecodeError::new(
                 DecodeErrorCode::Structural {
-                    reason: "replayed UE security capability must not be empty",
+                    reason: "replayed UE security capability requires at least two octets",
                 },
                 2,
             )

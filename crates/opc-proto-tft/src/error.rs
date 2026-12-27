@@ -194,6 +194,122 @@ pub enum TftErrorKind {
     EncodedLengthMismatch,
 }
 
+/// Standardized 3GPP NAS SM / ESM / 5GSM TFT failure cause classification
+/// (TS 24.008 §6.1.3.3.4 & Table 10.5.157; TS 24.301 §6.4.2.4 & Table 9.9.4.4.1;
+/// TS 24.501 Table 9.11.4.2.1).
+///
+/// The numeric discriminant is the canonical NAS SM/ESM/5GSM cause value
+/// (`41`, `42`, `44`, `45`). [`Self::gtpv2c_cause_code`] provides the
+/// corresponding TS 29.274 Table 8.4-1 GTPv2-C Cause value (`74`, `75`, `76`,
+/// `77`) without coupling this crate to transport-specific types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TftProtocolCause {
+    /// Cause #41: Semantic error in the TFT operation (GTPv2-C Cause #74).
+    SemanticErrorInTftOperation = 41,
+    /// Cause #42: Syntactical error in the TFT operation (GTPv2-C Cause #75).
+    SyntacticalErrorInTftOperation = 42,
+    /// Cause #44: Semantic errors in packet filter(s) (GTPv2-C Cause #76).
+    SemanticErrorsInPacketFilters = 44,
+    /// Cause #45: Syntactical errors in packet filter(s) (GTPv2-C Cause #77).
+    SyntacticalErrorsInPacketFilters = 45,
+}
+
+impl TftProtocolCause {
+    /// Return the canonical 3GPP NAS SM / ESM / 5GSM cause value (`41`, `42`,
+    /// `44`, or `45`).
+    #[must_use]
+    pub const fn esm_cause_code(self) -> u8 {
+        self as u8
+    }
+
+    /// Return the corresponding 3GPP TS 29.274 Table 8.4-1 GTPv2-C Cause value
+    /// (`74`, `75`, `76`, or `77`).
+    #[must_use]
+    pub const fn gtpv2c_cause_code(self) -> u8 {
+        match self {
+            Self::SemanticErrorInTftOperation => 74,
+            Self::SyntacticalErrorInTftOperation => 75,
+            Self::SemanticErrorsInPacketFilters => 76,
+            Self::SyntacticalErrorsInPacketFilters => 77,
+        }
+    }
+}
+
+impl TftErrorKind {
+    /// Classify a standalone TFT codec/model failure into its normative 3GPP
+    /// TS 24.008 §6.1.3.3.4 / §10.5.6.12 protocol cause (`#42`, `#44`, or `#45`).
+    ///
+    /// Context-dependent operation state errors (`#41`,
+    /// [`TftProtocolCause::SemanticErrorInTftOperation`]) depend on bearer
+    /// activation/modification context and are checked via
+    /// [`crate::TrafficFlowTemplate::validate_for_bearer_activation`] and
+    /// [`crate::TrafficFlowTemplate::validate_for_bearer_modification`].
+    #[must_use]
+    pub fn protocol_cause(&self) -> TftProtocolCause {
+        match self {
+            Self::ConflictingComponents { .. } | Self::InvalidPortRange => {
+                TftProtocolCause::SemanticErrorsInPacketFilters
+            }
+            Self::Truncated { field } if is_packet_filter_truncation_field(field) => {
+                TftProtocolCause::SyntacticalErrorsInPacketFilters
+            }
+            Self::InvalidPacketFilterIdentifier { .. }
+            | Self::DuplicatePacketFilterIdentifier { .. }
+            | Self::DuplicateEvaluationPrecedence { .. }
+            | Self::EmptyPacketFilterContents
+            | Self::PacketFilterContentsTooLong { .. }
+            | Self::ReservedComponentType { .. }
+            | Self::InvalidComponentLength { .. }
+            | Self::DuplicateComponent { .. }
+            | Self::InvalidIpv6PrefixLength { .. }
+            | Self::InvalidFlowLabel { .. }
+            | Self::InvalidVlanIdentifier { .. }
+            | Self::InvalidVlanPriority { .. } => {
+                TftProtocolCause::SyntacticalErrorsInPacketFilters
+            }
+            Self::NonZeroSpareBits {
+                field: "packet-filter-identifier parameter",
+            } => TftProtocolCause::SyntacticalErrorInTftOperation,
+            Self::NonZeroSpareBits { .. } => TftProtocolCause::SyntacticalErrorsInPacketFilters,
+            Self::InvalidValueLength { .. }
+            | Self::Truncated { .. }
+            | Self::LengthOverflow
+            | Self::ElementLimitExceeded { .. }
+            | Self::ReservedOperation { .. }
+            | Self::InvalidOperationHeader { .. }
+            | Self::InvalidPacketFilterList { .. }
+            | Self::InvalidPacketFilterCount { .. }
+            | Self::UnexpectedTrailingData
+            | Self::EmptyParameterList
+            | Self::InvalidParameterLength { .. }
+            | Self::StandardParameterAsUnknown { .. }
+            | Self::DuplicateParameterPacketFilterIdentifier { .. }
+            | Self::AuthorizationTokenWithoutFlowIdentifier { .. }
+            | Self::EncodedLengthMismatch => TftProtocolCause::SyntacticalErrorInTftOperation,
+        }
+    }
+}
+
+fn is_packet_filter_truncation_field(field: &str) -> bool {
+    field.starts_with("packet filter")
+        || matches!(
+            field,
+            "IPv4 address and mask"
+                | "IPv6 remote address"
+                | "IPv6 remote mask"
+                | "IPv6 address"
+                | "single port"
+                | "port range"
+                | "security parameter index"
+                | "type of service or traffic class"
+                | "IPv6 flow label"
+                | "MAC address"
+                | "VLAN identifier"
+                | "EtherType"
+        )
+}
+
 /// Structured, redaction-safe TFT error with an optional value-relative offset.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{kind}")]
@@ -216,6 +332,13 @@ impl TftError {
     /// Return the byte offset relative to the TFT value, when decoding supplied one.
     pub const fn offset(&self) -> Option<usize> {
         self.offset
+    }
+
+    /// Classify this TFT error into its normative 3GPP TS 24.008 §6.1.3.3.4
+    /// protocol cause.
+    #[must_use]
+    pub fn protocol_cause(&self) -> TftProtocolCause {
+        self.kind.protocol_cause()
     }
 
     pub(crate) const fn at(mut self, offset: usize) -> Self {

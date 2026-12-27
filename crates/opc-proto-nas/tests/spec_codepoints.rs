@@ -99,3 +99,173 @@ fn named_message_types_keep_their_raw_body_dispatch() {
         assert_eq!(encoded.as_ref(), body);
     }
 }
+
+#[test]
+fn ue_security_capability_enforces_two_octet_minimum_and_maps_all_5g_bit_positions() {
+    use opc_proto_nas::{NasCipheringAlgorithm, NasIntegrityAlgorithm, UeSecurityCapability};
+
+    // Fewer than 2 octets or odd 3-octet half-EPS capability fail closed (§9.11.3.54).
+    for invalid in [&[][..], &[0x80][..], &[0x80, 0x80, 0xc0][..]] {
+        assert!(
+            UeSecurityCapability::decode_value(invalid).is_err(),
+            "invalid capability {invalid:02x?} must fail"
+        );
+    }
+    // SecurityModeCommand also rejects 1-octet replayed UE security capability LV.
+    assert!(
+        SecurityModeCommand::decode_body(&[0x22, 0x00, 0x01, 0x80], DecodeContext::default())
+            .is_err()
+    );
+
+    let all_ciphering = [
+        NasCipheringAlgorithm::Nea0,
+        NasCipheringAlgorithm::Nea1,
+        NasCipheringAlgorithm::Nea2,
+        NasCipheringAlgorithm::Nea3,
+        NasCipheringAlgorithm::Nea4,
+        NasCipheringAlgorithm::Nea5,
+        NasCipheringAlgorithm::Nea6,
+        NasCipheringAlgorithm::Nea7,
+    ];
+    let all_integrity = [
+        NasIntegrityAlgorithm::Nia0,
+        NasIntegrityAlgorithm::Nia1,
+        NasIntegrityAlgorithm::Nia2,
+        NasIntegrityAlgorithm::Nia3,
+        NasIntegrityAlgorithm::Nia4,
+        NasIntegrityAlgorithm::Nia5,
+        NasIntegrityAlgorithm::Nia6,
+        NasIntegrityAlgorithm::Nia7,
+    ];
+
+    for (idx, &ea) in all_ciphering.iter().enumerate() {
+        let mask = 1u8 << (7 - idx);
+        let cap = UeSecurityCapability::decode_value(&[mask, 0x00]).unwrap();
+        for &probe in &all_ciphering {
+            assert_eq!(cap.supports_ciphering(probe), probe == ea);
+        }
+        assert_eq!(cap.encode_value(), vec![mask, 0x00]);
+    }
+    for (idx, &ia) in all_integrity.iter().enumerate() {
+        let mask = 1u8 << (7 - idx);
+        let cap = UeSecurityCapability::decode_value(&[0x00, mask]).unwrap();
+        for &probe in &all_integrity {
+            assert_eq!(cap.supports_integrity(probe), probe == ia);
+        }
+    }
+
+    // 4-octet EPS + spare octets 5..8 ignored on receive per §9.11.3.54.
+    let with_eps_and_spares =
+        UeSecurityCapability::decode_value(&[0xa0, 0x60, 0xe0, 0x70, 0x00, 0x00]).unwrap();
+    assert_eq!(with_eps_and_spares.eps_capabilities(), Some((0xe0, 0x70)));
+    let selected_nea2_nia2 = SelectedNasSecurityAlgorithms::from_octet(0x22).unwrap();
+    assert!(with_eps_and_spares.supports_selected(selected_nea2_nia2));
+    let selected_nea1_nia2 = SelectedNasSecurityAlgorithms::from_octet(0x12).unwrap();
+    assert!(!with_eps_and_spares.supports_selected(selected_nea1_nia2));
+
+    let smc_body = [0x22, 0x00, 0x02, 0xa0, 0x60];
+    let (_, command) =
+        SecurityModeCommand::decode_body(&smc_body, DecodeContext::default()).unwrap();
+    let replayed = command.parsed_replayed_ue_security_capability().unwrap();
+    assert!(replayed.supports_selected(command.selected_algorithms));
+}
+
+#[test]
+fn bundled_security_providers_fail_closed_for_unimplemented_snow3g_zuc_and_ia4_to_7() {
+    use opc_key::{KeyHandle, KeyId, KeyPurpose, Zeroizing, AES_256_GCM_SIV_KEY_LEN};
+    use opc_proto_nas::{
+        AesNasSecurityAlgorithms, NasAesKey, NasCipheringAlgorithm, NasConnectionId, NasCount,
+        NasIntegrityAlgorithm, NasKeyUsage, NasSecurityAlgorithms, NasSecurityDirection,
+        NasSecurityError, NullNasSecurityAlgorithms,
+    };
+    use opc_types::TenantId;
+
+    let key = KeyHandle::new(
+        KeyId::new("nas-key").unwrap(),
+        KeyPurpose::Session,
+        TenantId::from_static("tenant-a"),
+        Zeroizing::new([0x33; AES_256_GCM_SIV_KEY_LEN]),
+    );
+    let aes = AesNasSecurityAlgorithms::new(|_: &KeyHandle, _: NasKeyUsage| {
+        Ok(NasAesKey::new(Zeroizing::new([0x44; 16])))
+    });
+    let null = NullNasSecurityAlgorithms;
+    let count = NasCount::new(0, 1);
+
+    // AES provider supports NIA2 and NEA0/NEA2; SNOW 3G (1), ZUC (3), and 4..7 fail closed.
+    assert!(aes
+        .compute_mac(
+            NasIntegrityAlgorithm::Nia2,
+            &key,
+            count,
+            NasConnectionId::ThreeGpp,
+            NasSecurityDirection::Uplink,
+            b"\x01\x7e\x00\x41",
+        )
+        .is_ok());
+    for unsupported_int in [
+        NasIntegrityAlgorithm::Nia0,
+        NasIntegrityAlgorithm::Nia1,
+        NasIntegrityAlgorithm::Nia3,
+        NasIntegrityAlgorithm::Nia4,
+        NasIntegrityAlgorithm::Nia5,
+        NasIntegrityAlgorithm::Nia6,
+        NasIntegrityAlgorithm::Nia7,
+    ] {
+        assert_eq!(
+            aes.compute_mac(
+                unsupported_int,
+                &key,
+                count,
+                NasConnectionId::ThreeGpp,
+                NasSecurityDirection::Uplink,
+                b"\x01\x7e\x00\x41",
+            ),
+            Err(NasSecurityError::UnsupportedAlgorithm)
+        );
+    }
+
+    for supported_enc in [NasCipheringAlgorithm::Nea0, NasCipheringAlgorithm::Nea2] {
+        assert!(aes
+            .apply_cipher(
+                supported_enc,
+                &key,
+                count,
+                NasConnectionId::ThreeGpp,
+                NasSecurityDirection::Uplink,
+                b"\x7e\x00\x41",
+            )
+            .is_ok());
+    }
+    for unsupported_enc in [
+        NasCipheringAlgorithm::Nea1,
+        NasCipheringAlgorithm::Nea3,
+        NasCipheringAlgorithm::Nea4,
+        NasCipheringAlgorithm::Nea5,
+        NasCipheringAlgorithm::Nea6,
+        NasCipheringAlgorithm::Nea7,
+    ] {
+        assert_eq!(
+            aes.apply_cipher(
+                unsupported_enc,
+                &key,
+                count,
+                NasConnectionId::ThreeGpp,
+                NasSecurityDirection::Uplink,
+                b"\x7e\x00\x41",
+            ),
+            Err(NasSecurityError::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            null.apply_cipher(
+                unsupported_enc,
+                &key,
+                count,
+                NasConnectionId::ThreeGpp,
+                NasSecurityDirection::Uplink,
+                b"\x7e\x00\x41",
+            ),
+            Err(NasSecurityError::UnsupportedAlgorithm)
+        );
+    }
+}

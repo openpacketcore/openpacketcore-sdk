@@ -3176,3 +3176,49 @@ fn update_bearer_duplicate_nested_pco_discards_all_occurrences() {
     assert_eq!(projected.bearer_contexts[0].ebi, ebi(7));
     assert!(projected.bearer_contexts[0].tft.is_some());
 }
+
+#[test]
+fn bearer_tft_inverted_port_range_and_operation_forms_map_to_normative_gtpv2c_causes() {
+    let classify = |tft_value: &'static [u8]| {
+        let members = valid_request_members()
+            .into_iter()
+            .map(|ie| {
+                if ie.ie_type() == 84 {
+                    raw_ie(84, 0, tft_value)
+                } else {
+                    ie
+                }
+            })
+            .collect();
+        let bytes = raw_create_request_with_members(members);
+        let error = S2bMessage::decode(&bytes, procedure_context())
+            .expect_err("malformed Bearer TFT must fail during typed decode");
+        dedicated_bearer_decode_rejection_cause(error.error())
+    };
+
+    // TS 24.008 §6.1.3.3.4(c) / TS 29.274 Table 8.4-1: inverted port ranges
+    // (low > high) are semantically unsatisfiable packet filters -> Cause 76.
+    assert_eq!(
+        classify(&[0x21, 0x31, 0, 5, 0x41, 0x1f, 0x90, 0x00, 0x50]),
+        Some(CauseValue::SemanticErrorsInPacketFilters)
+    );
+    assert_eq!(
+        classify(&[0x21, 0x31, 0, 5, 0x51, 0x01, 0xbb, 0x00, 0x50]),
+        Some(CauseValue::SemanticErrorsInPacketFilters)
+    );
+
+    // TS 24.008 §6.1.3.3.4(b): Create new with 0 filters, Delete existing with
+    // non-zero filters, and No TFT operation without parameters -> Cause 75.
+    for wire in [&[0x20][..], &[0x41, 0x01][..], &[0xc0][..], &[0xd0][..]] {
+        assert_eq!(
+            classify(wire),
+            Some(CauseValue::SyntacticErrorInTftOperation)
+        );
+    }
+
+    // TS 24.008 §6.1.3.3.4(d): duplicate evaluation precedence -> Cause 77.
+    assert_eq!(
+        classify(&[0x22, 0x31, 5, 2, 0x30, 17, 0x32, 5, 2, 0x30, 6]),
+        Some(CauseValue::SyntacticErrorsInPacketFilters)
+    );
+}

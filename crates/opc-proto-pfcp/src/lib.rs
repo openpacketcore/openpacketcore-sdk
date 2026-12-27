@@ -12,8 +12,17 @@
 //! @req REQ-3GPP-TS29244-R18-001
 //! @conformance v0 — see CONFORMANCE.md
 
+pub mod heartbeat;
 pub mod ie;
 pub mod profile;
+
+pub use heartbeat::{
+    extract_heartbeat_recovery, PfcpAssociationState, PfcpHeartbeatConfig,
+    PfcpHeartbeatConfigError, PfcpHeartbeatError, PfcpHeartbeatRequestOutcome,
+    PfcpHeartbeatResponseOutcome, PfcpHeartbeatSnapshot, PfcpHeartbeatSupervisor,
+    PfcpHeartbeatTickOutcome, PfcpMonotonicMillis, PfcpPeerRecoveryObservation,
+    MAX_PFCP_SEQUENCE_NUMBER,
+};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use opc_protocol::{

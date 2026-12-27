@@ -140,10 +140,21 @@ profile failures and must cover at least these rules:
 - Semantic validation APIs must be additive and stable under semver if this
   profile is later graduated.
 
+- `ProfileValidationError::rejection_cause` and `offending_ie` map profile
+  failures to TS 29.244 §§7.6.3–7.6.10 response Causes (including
+  `CauseValue::MandatoryIeMissing` (`66`) and `OffendingIe { ie_type: 60 }`
+  when `Node ID` is omitted from `Session Establishment Request`).
+- `heartbeat::PfcpHeartbeatSupervisor` provides a deterministic, bounded,
+  monotonic-clock-driven sans-IO state machine for periodic Heartbeat Request
+  probing, `T1`/`N1` retransmission and terminal `TimedOut` detection, inbound
+  Heartbeat Request/Response handling, and `RecoveryTimeStamp` peer-restart /
+  regression handling (TS 29.244 §§6.2.1, 6.2.2, 7.4.2; TS 23.007 §19A;
+  TS 23.527 §4.2).
+
 ### Explicit non-goals
 
-- PFCP UDP transport, retransmission timers, peer liveness management, and
-  request/response transaction orchestration.
+- PFCP UDP socket transport and general session request/response transaction
+  orchestration (outside the sans-IO `heartbeat` supervisor).
 - SMF/UPF business logic, node selection, rule persistence, charging policy,
   traffic steering policy, or product-specific admission decisions.
 - PFD Management, Subscriber Management, and non-N4/Sxa/Sxb procedures outside

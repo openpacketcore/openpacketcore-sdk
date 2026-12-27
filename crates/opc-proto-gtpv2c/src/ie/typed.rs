@@ -10,7 +10,7 @@
 use core::fmt;
 
 use bytes::{BufMut, BytesMut};
-use opc_proto_tft::{TftError, TftErrorKind, TrafficFlowTemplate};
+use opc_proto_tft::{TftError, TftProtocolCause, TrafficFlowTemplate};
 use opc_protocol::{
     DecodeContext, DecodeError, DecodeErrorCode, DuplicateIePolicy, EncodeContext, EncodeError,
     EncodeErrorCode, SpecRef, UnknownIePolicy,
@@ -400,29 +400,11 @@ fn bearer_tft_decode_error(error: TftError, value_offset: usize) -> DecodeError 
         .offset()
         .and_then(|relative| value_offset.checked_add(relative))
         .unwrap_or(value_offset);
-    let reason = match error.kind() {
-        TftErrorKind::ConflictingComponents { .. } => PACKET_FILTER_SEMANTIC_ERROR_REASON,
-        TftErrorKind::Truncated { field } if field.starts_with("packet filter") => {
-            PACKET_FILTER_SYNTAX_ERROR_REASON
-        }
-        TftErrorKind::InvalidPacketFilterIdentifier { .. }
-        | TftErrorKind::DuplicatePacketFilterIdentifier { .. }
-        | TftErrorKind::DuplicateEvaluationPrecedence { .. }
-        | TftErrorKind::EmptyPacketFilterContents
-        | TftErrorKind::PacketFilterContentsTooLong { .. }
-        | TftErrorKind::ReservedComponentType { .. }
-        | TftErrorKind::InvalidComponentLength { .. }
-        | TftErrorKind::DuplicateComponent { .. }
-        | TftErrorKind::InvalidIpv6PrefixLength { .. }
-        | TftErrorKind::InvalidPortRange
-        | TftErrorKind::InvalidFlowLabel { .. }
-        | TftErrorKind::InvalidVlanIdentifier { .. }
-        | TftErrorKind::InvalidVlanPriority { .. } => PACKET_FILTER_SYNTAX_ERROR_REASON,
-        TftErrorKind::NonZeroSpareBits {
-            field: "packet-filter-identifier parameter",
-        } => TFT_OPERATION_SYNTAX_ERROR_REASON,
-        TftErrorKind::NonZeroSpareBits { .. } => PACKET_FILTER_SYNTAX_ERROR_REASON,
-        _ => TFT_OPERATION_SYNTAX_ERROR_REASON,
+    let reason = match error.protocol_cause() {
+        TftProtocolCause::SemanticErrorsInPacketFilters => PACKET_FILTER_SEMANTIC_ERROR_REASON,
+        TftProtocolCause::SyntacticalErrorsInPacketFilters => PACKET_FILTER_SYNTAX_ERROR_REASON,
+        TftProtocolCause::SyntacticalErrorInTftOperation
+        | TftProtocolCause::SemanticErrorInTftOperation => TFT_OPERATION_SYNTAX_ERROR_REASON,
     };
     DecodeError::new(DecodeErrorCode::Structural { reason }, error_offset).with_spec_ref(spec_ref())
 }

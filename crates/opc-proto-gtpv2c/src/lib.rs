@@ -167,10 +167,11 @@ pub use message::{Message, OwnedMessage};
 pub use n1_mode::{N1ModeApcoError, N1ModeApcoRequest, N1ModeApcoResponse};
 pub use pco::{
     IpcpDnsRequest, IpcpNakCorrelation, PcoAddressConfiguration, PcoDecodeError, PcoDecoded,
-    PcoIpcpDiscard, PcoIpcpDiscardReason, PcoRequest, PcscfAddressRequest, PcscfRequest,
-    PCO_CONTAINER_DNS_SERVER_IPV4, PCO_CONTAINER_DNS_SERVER_IPV6, PCO_CONTAINER_IPV4_LINK_MTU,
-    PCO_CONTAINER_P_CSCF_IPV4, PCO_CONTAINER_P_CSCF_IPV6, PCO_CONTAINER_P_CSCF_RESELECTION_SUPPORT,
-    PCO_HEADER_PPP_FOR_IP_PDN, PCO_MAX_CONTAINERS, PCO_PROTOCOL_IPCP,
+    PcoEncodeError, PcoIpcpDiscard, PcoIpcpDiscardReason, PcoRequest, PcscfAddressRequest,
+    PcscfRequest, PCO_CONTAINER_DNS_SERVER_IPV4, PCO_CONTAINER_DNS_SERVER_IPV6,
+    PCO_CONTAINER_IPV4_LINK_MTU, PCO_CONTAINER_P_CSCF_IPV4, PCO_CONTAINER_P_CSCF_IPV6,
+    PCO_CONTAINER_P_CSCF_RESELECTION_SUPPORT, PCO_HEADER_PPP_FOR_IP_PDN, PCO_MAX_CONTAINERS,
+    PCO_PROTOCOL_IPCP,
 };
 #[allow(deprecated)]
 pub use s2b::{
