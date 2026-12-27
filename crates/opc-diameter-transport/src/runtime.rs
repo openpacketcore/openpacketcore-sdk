@@ -409,6 +409,7 @@ impl From<DiameterTlsError> for DiameterPeerRuntimeError {
 pub struct DiameterApplicationMessage {
     message: OwnedMessage,
     admission: PeerCommandAdmission,
+    sctp_stream_id: Option<u16>,
 }
 
 impl DiameterApplicationMessage {
@@ -426,6 +427,12 @@ impl DiameterApplicationMessage {
     pub const fn admission(&self) -> PeerCommandAdmission {
         self.admission
     }
+
+    /// Inbound SCTP stream identifier when delivered over DTLS/SCTP, or `None`
+    /// for stream-less TLS/TCP runtimes.
+    pub const fn sctp_stream_id(&self) -> Option<u16> {
+        self.sctp_stream_id
+    }
 }
 
 impl fmt::Debug for DiameterApplicationMessage {
@@ -434,6 +441,7 @@ impl fmt::Debug for DiameterApplicationMessage {
             .debug_struct("DiameterApplicationMessage")
             .field("message", &"<redacted>")
             .field("admission", &self.admission)
+            .field("sctp_stream_id", &self.sctp_stream_id)
             .finish()
     }
 }
@@ -534,6 +542,22 @@ pub struct DiameterPeerHandle<E = DiameterTlsEvidence> {
     _lifetime: Arc<RuntimeHandleLifetime>,
 }
 
+impl DiameterPeerHandle<DiameterDtlsSctpEvidence> {
+    /// Emit one admitted application message on a selected reliable ordered SCTP
+    /// stream before the absolute deadline (RFC 6083 section 4.4 / RFC 6733
+    /// section 2.1.1). Control traffic (DWR/DWA/DPR/DPA and DTLS control) stays
+    /// on stream zero.
+    pub async fn send_application_on_stream(
+        &self,
+        message: OwnedMessage,
+        stream_id: u16,
+        deadline: Instant,
+    ) -> Result<PeerCommandAdmission, DiameterPeerRuntimeError> {
+        self.send_application_with_stream(message, Some(stream_id), deadline)
+            .await
+    }
+}
+
 impl<E> DiameterPeerHandle<E>
 where
     E: Clone,
@@ -542,6 +566,16 @@ where
     pub async fn send_application(
         &self,
         message: OwnedMessage,
+        deadline: Instant,
+    ) -> Result<PeerCommandAdmission, DiameterPeerRuntimeError> {
+        self.send_application_with_stream(message, None, deadline)
+            .await
+    }
+
+    async fn send_application_with_stream(
+        &self,
+        message: OwnedMessage,
+        stream_id: Option<u16>,
         deadline: Instant,
     ) -> Result<PeerCommandAdmission, DiameterPeerRuntimeError> {
         {
@@ -557,6 +591,7 @@ where
         self.enqueue(
             WriterCommand::Application {
                 message,
+                stream_id,
                 deadline,
                 result: result_tx,
             },
@@ -1055,6 +1090,7 @@ impl WatchdogAnswerAuthority {
 enum WriterCommand {
     Application {
         message: OwnedMessage,
+        stream_id: Option<u16>,
         deadline: Instant,
         result: oneshot::Sender<Result<PeerCommandAdmission, DiameterPeerRuntimeError>>,
     },
@@ -1620,9 +1656,9 @@ async fn reader_loop(
         if Instant::now() >= core.hard_deadline {
             return Err(core.classify_transport(DiameterTlsError::DeadlineExceeded));
         }
-        let wire = tokio::time::timeout_at(
+        let received = tokio::time::timeout_at(
             core.hard_deadline,
-            receiver.receive_frame(
+            receiver.receive_frame_with_metadata(
                 core.frame_limits,
                 core.frame_completion_timeout,
                 core.hard_deadline,
@@ -1631,7 +1667,8 @@ async fn reader_loop(
         .await
         .map_err(|_| core.classify_transport(DiameterTlsError::DeadlineExceeded))?
         .map_err(|error| core.classify_transport(error))?;
-        let message = decode_wire_frame(wire, core.frame_limits)
+        let sctp_stream_id = received.sctp_stream_id;
+        let message = decode_wire_frame(received.wire, core.frame_limits)
             .map_err(|error| core.classify_transport(error))?;
         // RFC 3539 resets Tw for every structurally valid received Diameter
         // message, including transport-owned commands consumed below.
@@ -1648,8 +1685,11 @@ async fn reader_loop(
                     )
                     .map_err(|_| DiameterPeerRuntimeError::CommandNotAdmitted)?;
                 state.application_quiesced = false;
-                let outcome =
-                    applications.try_send(DiameterApplicationMessage { message, admission });
+                let outcome = applications.try_send(DiameterApplicationMessage {
+                    message,
+                    admission,
+                    sctp_stream_id,
+                });
                 drop(state);
                 match outcome {
                     Ok(()) => {}
@@ -2159,6 +2199,7 @@ async fn write_command(
     match command {
         WriterCommand::Application {
             message,
+            stream_id,
             deadline,
             result,
         } => {
@@ -2196,7 +2237,8 @@ async fn write_command(
                 state.application_quiesced = false;
                 (admission, wire)
             };
-            match write_runtime_wire_frame(sender, core, &wire, deadline).await {
+            match write_runtime_wire_frame_on_stream(sender, core, &wire, stream_id, deadline).await
+            {
                 Ok(state) => {
                     // Commit success under the first post-flush state guard.
                     // A deadline queued behind this guard must observe the
@@ -2401,13 +2443,24 @@ async fn write_runtime_frame<'a>(
         }
     };
     drop(state);
-    write_runtime_wire_frame(sender, core, &wire, deadline).await
+    write_runtime_wire_frame_on_stream(sender, core, &wire, None, deadline).await
 }
 
+#[cfg(test)]
 async fn write_runtime_wire_frame<'a>(
     sender: &mut dyn ProtectedFrameSender,
     core: &'a RuntimeCore,
     wire: &[u8],
+    deadline: Instant,
+) -> Result<tokio::sync::MutexGuard<'a, RuntimeState>, DiameterPeerRuntimeError> {
+    write_runtime_wire_frame_on_stream(sender, core, wire, None, deadline).await
+}
+
+async fn write_runtime_wire_frame_on_stream<'a>(
+    sender: &mut dyn ProtectedFrameSender,
+    core: &'a RuntimeCore,
+    wire: &[u8],
+    stream_id: Option<u16>,
     deadline: Instant,
 ) -> Result<tokio::sync::MutexGuard<'a, RuntimeState>, DiameterPeerRuntimeError> {
     drop(core.active_state().await?);
@@ -2426,7 +2479,7 @@ async fn write_runtime_wire_frame<'a>(
     }
     let emission = tokio::time::timeout_at(
         deadline,
-        sender.send_frame(wire, core.frame_limits, deadline),
+        sender.send_frame_on_stream(wire, stream_id, core.frame_limits, deadline),
     )
     .await;
     let emission = match emission {
@@ -3726,6 +3779,7 @@ mod tests {
             .send(DiameterApplicationMessage {
                 message: message.clone(),
                 admission,
+                sctp_stream_id: None,
             })
             .await
             .expect("buffer test application message");

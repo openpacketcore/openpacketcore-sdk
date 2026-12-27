@@ -14,14 +14,15 @@ use tokio::time::Instant;
 
 use crate::frame::{borrowed, read_frame, write_frame, write_wire_frame};
 use crate::tls::{
-    begin_generation, bind_inband_socket, fail_inband_socket, finish_connection,
-    upgrade_client_socket, upgrade_server_socket, DiameterConnectionRole, DiameterTlsConnection,
-    DiameterTlsError, DiameterTlsPolicy, ExpectedPeerIdentity, SocketShutdownGuard,
+    abort_inband_socket, begin_generation, bind_inband_socket, fail_inband_socket,
+    finish_connection, upgrade_client_socket, upgrade_server_socket, AbortableTcpStream,
+    DiameterConnectionRole, DiameterTlsConnection, DiameterTlsError, DiameterTlsPolicy,
+    ExpectedPeerIdentity, SocketShutdownGuard,
 };
 
 /// Outbound cleartext typestate before the sole permitted CER is emitted.
 pub struct DiameterInbandTlsInitiator {
-    tcp: TcpStream,
+    tcp: AbortableTcpStream,
     shutdown: SocketShutdownGuard,
     session: PeerSession,
     generation: PeerSessionGeneration,
@@ -35,7 +36,7 @@ pub struct DiameterInbandTlsInitiator {
 /// Outbound cleartext typestate after CER, permitting only the correlated CEA
 /// followed immediately by a TLS client handshake on the same TCP stream.
 pub struct DiameterInbandTlsInitiatorAwaitingAnswer {
-    tcp: TcpStream,
+    tcp: AbortableTcpStream,
     shutdown: SocketShutdownGuard,
     session: PeerSession,
     generation: PeerSessionGeneration,
@@ -47,7 +48,7 @@ pub struct DiameterInbandTlsInitiatorAwaitingAnswer {
 
 /// Inbound cleartext typestate before the sole permitted CER is received.
 pub struct DiameterInbandTlsResponder {
-    tcp: TcpStream,
+    tcp: AbortableTcpStream,
     shutdown: SocketShutdownGuard,
     session: PeerSession,
     generation: PeerSessionGeneration,
@@ -60,7 +61,7 @@ pub struct DiameterInbandTlsResponder {
 /// Inbound cleartext typestate after CER, permitting only the canonical CEA
 /// followed immediately by a TLS server handshake on the same TCP stream.
 pub struct DiameterInbandTlsResponderCerReceived {
-    tcp: TcpStream,
+    tcp: AbortableTcpStream,
     shutdown: SocketShutdownGuard,
     session: PeerSession,
     generation: PeerSessionGeneration,
@@ -245,7 +246,11 @@ impl DiameterInbandTlsInitiatorAwaitingAnswer {
         let message = match read_frame(&mut self.tcp, self.policy.frame_limits(), deadline).await {
             Ok(message) => message,
             Err(error) => {
-                fail_inband_socket(&mut self.session, self.generation, self.shutdown);
+                if error == DiameterTlsError::InvalidFrame {
+                    abort_inband_socket(&mut self.session, self.generation, self.shutdown);
+                } else {
+                    fail_inband_socket(&mut self.session, self.generation, self.shutdown);
+                }
                 return Err(error);
             }
         };
@@ -342,7 +347,11 @@ impl DiameterInbandTlsResponder {
         let message = match read_frame(&mut self.tcp, self.policy.frame_limits(), deadline).await {
             Ok(message) => message,
             Err(error) => {
-                fail_inband_socket(&mut self.session, self.generation, self.shutdown);
+                if error == DiameterTlsError::InvalidFrame {
+                    abort_inband_socket(&mut self.session, self.generation, self.shutdown);
+                } else {
+                    fail_inband_socket(&mut self.session, self.generation, self.shutdown);
+                }
                 return Err(error);
             }
         };
