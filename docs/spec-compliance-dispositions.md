@@ -10,31 +10,34 @@ The umbrella tracks implementation and qualification separately.
 
 | Finding | Verified behavior and disposition |
 | --- | --- |
-| TFT error causes | The shared TFT parser returns typed errors. GTPv2-C maps them at the protocol boundary in `bearer_tft_decode_error`, `dedicated_bearer_decode_rejection_cause`, and `DedicatedBearerError::request_rejection_cause`. The existing dedicated-bearer tests cover operation semantics and packet-filter syntax/semantics. Keep the reusable TFT parser independent of GTP-specific Cause values. |
-| Extended Bearer QoS | GTPv2-C uses a 22-octet known prefix with four 40-bit rates in kbit/s. TS 24.008's NAS QoS extension bits are a different IE format. The existing codec ignores trailing extension octets and validates the rate bounds. Adding NAS bits to this GTP IE would corrupt the wire format. |
-| NAS EEA/EIA suites | The cited `crates/opc-nas/src/security.rs` does not exist. `opc-proto-nas` is a 5GS codec with caller-owned algorithm selection, AES NIA2/NEA2 and explicit null algorithms; it does not implement an EPS UE/MME. TS 33.401 §§5.1.3.2/5.1.4.2 make EEA3/EIA3 optional, while requiring algorithms 1 and 2 in EPS UE/MME endpoints. TS 33.402 §13.3 concerns unauthenticated WLAN emergency calls, not a ZUC negotiation requirement. The missing provider is an explicitly unsupported feature, not a reproduced violation of the cited endpoint requirement. |
-| TWAN identifiers | `SwmWlanSsid::try_new` enforces 1–32 UTF-8 octets. `SwmBasicServiceSetIdentifier::from_text` validates the 17-octet textual BSSID, its separators, hex digits, and address validity. The six-byte internal representation is encoded as the specified UTF8String, not a six-octet AVP. No missing decoder length check was reproduced. |
-| TFT VLAN identifiers (folded #1364) | Keep the inclusive range 0–4095. TS 24.008 §10.5.6.12 assigns a 12-bit field to C-TAG and S-TAG VID and excludes neither endpoint at the TFT wire layer. The constructor and independent wire fixtures admit 0 and 4095; values above 4095 remain invalid. VLAN assignment policy at other layers does not narrow this wire field. |
+| TFT error causes | `opc-proto-tft` now exposes transport-neutral `TftProtocolCause` (`#41`/`#42`/`#44`/`#45` SM/ESM/5GSM and `#74`–`#77` GTPv2-C), `TftError::protocol_cause`, and `TrafficFlowTemplate::{validate_for_bearer_activation, validate_for_bearer_modification}`, classifying inverted port ranges (`low > high`) as `SemanticErrorsInPacketFilters`. GTPv2-C delegates `bearer_tft_decode_error` directly to `TftError::protocol_cause`. |
+| Extended Bearer QoS | GTPv2-C uses a 22-octet known prefix with four 40-bit rates in kbit/s (up to `1,099,511,627,775` kbit/s). TS 24.008's NAS QoS extension bits are a different IE format. The existing codec ignores trailing extension octets and validates the rate bounds. Adding NAS bits to this GTP IE would corrupt the wire format. |
+| NAS EEA/EIA suites | The cited `crates/opc-nas/src/security.rs` does not exist. `opc-proto-nas` is a 5GS codec with caller-owned algorithm selection, AES NIA2/NEA2, explicit null algorithms, typed `UeSecurityCapability` (`5G-EA0..7`/`5G-IA0..7` and paired `EEA`/`EIA`), and `SecurityModeCommand` two-octet minimum capability validation; it does not implement an EPS UE/MME. TS 33.401 §§5.1.3.2/5.1.4.2 make EEA3/EIA3 optional, while requiring algorithms 1 and 2 in EPS UE/MME endpoints. TS 33.402 §13.3 concerns unauthenticated WLAN emergency calls, not a ZUC negotiation requirement. Unsupported SNOW/ZUC identifiers fail closed with `UnsupportedAlgorithm`. |
+| TWAN identifiers | SWm `SwmWlanSsid::try_new` enforces 1–32 UTF-8 octets and `SwmBasicServiceSetIdentifier::from_text` validates the 17-octet textual BSSID (`UTF8String` in `Access-Network-Info`). For binary `3GPP-TWAN-Identifier` (`AVP 29`, Vendor `10415`), `TwanIdentifierAvp` enforces 1–32 SSID octets, exact six-octet binary BSSID framing, `PLMNI`/`OPNAI` mutual exclusion, and BCD PLMN validation. |
+| TFT VLAN identifiers (folded #1364) | Keep the inclusive range 0–4095 at the wire layer (TS 24.008 §10.5.6.12 assigns a 12-bit field to C-TAG and S-TAG VID and excludes neither endpoint), while exposing IEEE 802.1Q Table 9-2 classification helpers (`is_priority_tagged` for `0`, `is_assignable_vlan_id` for `1..=4094`, and `is_ieee8021q_reserved` for `4095`) for higher-layer policy checks. |
 
-Sources: [TS 29.274 §8.15](https://www.etsi.org/deliver/etsi_ts/129200_129299/129274/19.06.00_60/ts_129274v190600p.pdf),
-[TS 29.273 §5.2.3.22](https://www.etsi.org/deliver/etsi_ts/129200_129299/129273/18.06.00_60/ts_129273v180600p.pdf),
+Sources: [TS 29.274 §§8.15, 8.100](https://www.etsi.org/deliver/etsi_ts/129200_129299/129274/19.06.00_60/ts_129274v190600p.pdf),
+[TS 29.273 §§5.2.3.22, 5.2.3.24](https://www.etsi.org/deliver/etsi_ts/129200_129299/129273/18.06.00_60/ts_129273v180600p.pdf),
+[TS 29.061 §16.4.7.2](https://www.etsi.org/deliver/etsi_ts/129000_129099/129061/18.00.00_60/ts_129061v180000p.pdf),
 and [TS 32.299 §7.2.30A](https://www.etsi.org/deliver/etsi_ts/132200_132299/132299/18.00.00_60/ts_132299v180000p.pdf).
 The TFT format is defined by
-[TS 24.008 V18.6.0 §10.5.6.12](https://www.etsi.org/deliver/etsi_ts/124000_124099/124008/18.06.00_60/ts_124008v180600p.pdf).
+[TS 24.008 V18.6.0 §§6.1.3.3.4, 10.5.6.12](https://www.etsi.org/deliver/etsi_ts/124000_124099/124008/18.06.00_60/ts_124008v180600p.pdf).
 The issue's TS 24.302 §7.4.3.1 citation describes ePDG-initiated disconnection,
 not TFT encoding.
 
 Code and regression witnesses:
 
-- [GTP TFT error mapping](../crates/opc-proto-gtpv2c/src/ie/typed.rs),
+- [TFT protocol cause mapping](../crates/opc-proto-tft/src/error.rs),
+  [TFT cause regression tests](../crates/opc-proto-tft/tests/tft_cause_mapping.rs),
+  [GTP TFT error mapping](../crates/opc-proto-gtpv2c/src/ie/typed.rs),
   [dedicated-bearer protocol causes](../crates/opc-proto-gtpv2c/src/dedicated_bearer.rs),
   and [dedicated-bearer tests](../crates/opc-proto-gtpv2c/tests/dedicated_bearer.rs).
-- [TWAN value validation](../crates/opc-proto-diameter/src/apps/swm/location.rs)
-  and [wire/constructor regression tests](../crates/opc-proto-diameter/tests/swm_diameter_eap_location.rs),
-  including `malformed_child_vendor_flags_cardinality_and_values_fail_closed`,
-  `common_bssid_spellings_are_accepted_and_canonicalized`, and
-  `public_constructors_enforce_bounds_without_value_bearing_errors`.
-- [NAS conformance and provider scope](../crates/opc-proto-nas/CONFORMANCE.md).
+- [SWm TWAN value validation](../crates/opc-proto-diameter/src/apps/swm/location.rs),
+  [SWm wire/constructor regression tests](../crates/opc-proto-diameter/tests/swm_diameter_eap_location.rs),
+  [binary 3GPP-TWAN-Identifier AVP](../crates/opc-proto-diameter/src/avp/twan.rs),
+  and [TWAN-Identifier boundary tests](../crates/opc-proto-diameter/tests/twan_identifier_bounds.rs).
+- [NAS conformance and provider scope](../crates/opc-proto-nas/CONFORMANCE.md)
+  and [NAS security capability/codepoint tests](../crates/opc-proto-nas/tests/spec_codepoints.rs).
 - [TFT VID boundary fixtures](../crates/opc-proto-tft/tests/tft_codec.rs),
   `vlan_identifier_wire_boundaries_include_zero_and_all_twelve_bits`.
 
@@ -54,19 +57,29 @@ above. They do not claim complete protocol or runtime qualification.
 
 ## PFCP/GTPv2-C work list #1359
 
-The PFCP profile requires mandatory Node ID and permits incremental rule
-references to existing session state. Existing GTPv2-C unknown-IE handling defaults to
+The PFCP profile requires mandatory singleton `Node ID` (IE `60`) on
+`SessionEstablishmentRequest` (mapping omission to `CauseValue::MandatoryIeMissing`
+`66` and `OffendingIe { ie_type: 60 }` via `ProfileValidationError::{rejection_cause, offending_ie}`)
+and permits incremental `SessionModificationRequest` rule references (`UpdatePdr`,
+`UpdateFar`, `UpdateQer`, `UpdateUrr`, `RemovePdr`, `RemoveFar`, and parameter-only
+updates) to existing session state. Existing GTPv2-C unknown-IE handling defaults to
 preservation and offers explicit drop/reject policies; an optional unknown IE
-does not abort the default receiver. The witnesses are
+does not abort the default receiver at top-level or nested `BearerContext` scope.
+The witnesses are
 [unknown-IE policy tests](../crates/opc-proto-gtpv2c/tests/unknown_ie_policy.rs)
 and [procedure receiver tests](../crates/opc-proto-gtpv2c/tests/s2b_receive_policy.rs),
 including `procedure_families_discard_known_unexpected_types_and_preserve_unknown_optional_ies`.
 
-The cited PFCP `src/runtime.rs` does not exist. The
-[PFCP crate](../crates/opc-proto-pfcp/README.md) explicitly excludes UDP transport,
-retransmission, and node lifecycle. Responding to a Heartbeat Request is not
-an association supervision state machine. No timeout-state-machine repair is
-claimed; implementing such a supervisor remains separate runtime work.
+Although the cited `src/runtime.rs` did not exist and `opc-proto-pfcp` keeps UDP
+socket transport caller-owned, `opc-proto-pfcp` now provides a deterministic,
+sans-IO association heartbeat and peer-restart supervision engine in
+[`opc_proto_pfcp::heartbeat::PfcpHeartbeatSupervisor`](../crates/opc-proto-pfcp/src/heartbeat.rs)
+([tests](../crates/opc-proto-pfcp/tests/heartbeat_supervision.rs)), implementing
+TS 29.244 §§6.2.1, 6.2.2, 6.4, and 7.4.2 (`T1`/`N1` same-sequence retransmission,
+terminal `TimedOut` transition after `N1` retries, sequence-echoed `HeartbeatResponse`
+generation tolerating optional trailing IEs, stale-sequence filtering,
+`PeerRestartDetected` on increased `Recovery Time Stamp`, and TS 23.007 §19A
+regression discard).
 
 ## GTP-U multi-homing #1347
 
@@ -180,14 +193,19 @@ Witnesses: [safe boundary](../crates/opc-sctp/src/lib.rs),
 ## SCTP work list #1351: lifecycle and terminal framing errors
 
 [RFC 6083 §4.6](https://www.rfc-editor.org/rfc/rfc6083.html#section-4.6)
-leaves renegotiation use to the upper layer. It does not require automatic
-HelloRequest handling or uninterrupted writes. The generic explicit rekey
-profile retains §4.7 drain/key barriers; Diameter uses bounded connection
-retirement. [RFC 6525 §6.3.1](https://www.rfc-editor.org/rfc/rfc6525.html#section-6.3.1)
+leaves renegotiation initiation to the upper layer rather than requiring
+automatic HelloRequest handling. `DtlsSctpPolicy::with_rekey` and
+`DiameterDtlsSctpConnection::rekey(deadline)` expose opt-in hitless DTLS-over-SCTP
+rekeying across multiple epochs while enforcing RFC 6083 §§4.7–4.8 exporter key
+installation, sender-dry `ChangeCipherSpec` drain, key activation and old-key
+retirement barriers without dropping in-flight multi-stream application traffic.
+[RFC 6525 §§6.1.1–6.1.3, 6.3.1–6.3.4](https://www.rfc-editor.org/rfc/rfc6525.html#section-6.3.1)
 separates enabling stream reconfiguration from subscribing to its events.
-Reset requests are disabled by default. The N2 owner observes lifecycle events
-but exposes no reset/add-stream initiation API. RFC 6083 §4.8 concerns shared
-keys, not stream resets.
+`opc-libsctp-sys` and `opc-sctp` now expose `SctpStreamReconfigPolicy`
+(`SCTP_ENABLE_STREAM_RESET`, `SCTP_RESET_STREAMS`, `SCTP_RESET_ASSOC` and
+`SCTP_ADD_STREAMS`), disabled by default and verified against `<linux/sctp.h>`,
+while strictly disqualifying stream-reconfiguration-enabled associations from
+RFC 6083 DTLS (`is_pristine_rfc6083_auth_state() == false`).
 
 `SctpAssociationAbortHandle::abort_on_wire` uses zero-time SO_LINGER and drops
 the owned Tokio registration synchronously before closing the descriptor.
@@ -215,13 +233,18 @@ privileged capture environment; kernel notification evidence alone is not a
 packet-capture receipt. Custom abort text is unsupported on Linux one-to-one
 sockets.
 
-The TLS/TCP carrier still uses `shutdown(Shutdown::Both)`, which normally sends
-FIN. Its terminal close fails closed but does **not** implement the TCP RST
-required by RFC 6733 §2.1. This is a known TCP limitation; the SCTP fix does not
-qualify TCP reset behavior.
+For TCP and TLS/TCP Diameter carriers, unparseable framing (`DiameterTlsError::InvalidFrame`)
+now sets zero-time `SO_LINGER` (`opc_sctp::set_socket_abort_on_close`) on a
+single-descriptor `SharedTcpHandle` / `AbortableTcpStream` and closes the socket
+without emitting TLS `close_notify` or `FIN`, generating the immediate kernel
+TCP `RST` (`ECONNRESET`) required by RFC 6733 §2.1 across cleartext TCP prelude
+(both roles), sequential TLS/TCP, and concurrent `DiameterPeerRuntime`, while
+keeping normal `close()` / `disconnect()` graceful (`FIN`).
 
 Witnesses: [descriptor ownership](../crates/opc-sctp/src/socket_descriptor.rs),
-[native Diameter regression](../crates/opc-diameter-transport/src/dtls_tests/wire_abort.rs),
+[UAPI static assertions](../crates/opc-sctp/tests/n2_lifecycle_uapi.c),
+[native Diameter SCTP regression](../crates/opc-diameter-transport/src/dtls_tests/wire_abort.rs),
+[TCP/TLS RST regression](../crates/opc-diameter-transport/tests/tls_tcp.rs),
 [RFC 6458 §§4.1.7, 8.1.4](https://www.rfc-editor.org/rfc/rfc6458.html#section-8.1.4), and
 [Linux one-to-one flag and linger handling](https://github.com/torvalds/linux/blob/v6.8/net/sctp/socket.c).
 
@@ -230,24 +253,26 @@ Witnesses: [descriptor ownership](../crates/opc-sctp/src/socket_descriptor.rs),
 [RFC 6733 §2.1.1](https://www.rfc-editor.org/rfc/rfc6733.html#section-2.1.1)
 requires Diameter receivers to accept any negotiated stream, including
 unordered delivery. Sequential and concurrent DTLS/SCTP receivers implement
-that contract. DTLS Handshake, CCS and Alert records remain ordered on stream
-zero. The sequential `send_message_on_stream` API retains generation-bound
-command admission; SCTP enforces the negotiated stream range, and stream 65535
-is rejected locally.
+that contract. DTLS Handshake, CCS and Alert records, as well as Diameter
+connection-maintenance messages (`DWR`/`DWA`/`DPR`/`DPA`), remain ordered on
+stream zero. Both sequential (`send_message_on_stream`,
+`receive_message_with_stream`) and concurrent runtime
+(`DiameterPeerHandle::send_application_on_stream`,
+`DiameterApplicationMessage::sctp_stream_id`) surfaces expose negotiated
+multi-stream send and inbound stream metadata while rejecting reserved stream
+65535 locally.
 
-Default sends, `DiameterPeerRuntime`, and the unprotected
-`DiameterSctpAssociation` facade send on ordered stream zero. The concurrent
-runtime and unprotected facade do not expose inbound stream metadata. Those
-are API and scheduling limits, not violations of the receiver requirement or
-of RFC 6083 §4.4's permission to send application records on stream zero.
-The generic RFC 6083 API retains its separately configured stream policy.
+Default `send_application` and the unprotected `DiameterSctpAssociation` facade
+continue to default to ordered stream zero, while the generic RFC 6083 API
+retains its separately configured stream policy.
 
 [Stream regressions](../crates/opc-diameter-transport/src/dtls_tests/diameter_streams.rs)
-cover both roles and runtime forms, unordered delivery, selected-stream sends
-and invalid metadata/control placement. Native qualification exercises streams
-1, 7 and 15 as well as stream zero. An unordered application record overtaking
-Finished during the initial handshake remains a qualification gap; steady-state
-multistream tests do not establish that behavior.
+cover both roles and runtime forms, unordered delivery, selected-stream sends,
+invalid metadata/control placement, and preservation of buffered epoch-1
+unordered/multi-stream `ApplicationData` records that overtake `ChangeCipherSpec`
+or `Finished` during initial handshake completion and `into_peer_runtime`
+conversion (without releasing plaintext if `Finished` verification fails).
+Native qualification exercises streams 1, 7 and 15 as well as stream zero.
 
 ## PKI profiles in #1353
 
@@ -323,26 +348,37 @@ ECDHE-only and has no RFC 6083 transport claim.
 
 ## Diameter runtime work list #1358
 
-The cited `src/apps/rfc7683.rs` and `src/routing.rs` do not exist in
-`opc-proto-diameter`. SWm messages parse and preserve DOIC, DRMP and redirect
-AVPs. The [peer runtime](../crates/opc-diameter-transport/src/runtime.rs) owns
-bounded transport queues, correlated requests, watchdogs and disconnects. It
-does not implement DOIC abatement, realm routing, priority scheduling or a
-redirect cache. Applications must supply abatement before advertising DOIC.
-Codec fields alone do not assert those runtime capabilities.
+Although the originally cited `src/apps/rfc7683.rs` did not exist, `opc-proto-diameter`
+now provides bounded, sans-IO protocol engines in
+[`src/overload.rs`](../crates/opc-proto-diameter/src/overload.rs) and
+[`src/routing.rs`](../crates/opc-proto-diameter/src/routing.rs) alongside SWm
+AVP codecs. The [peer runtime](../crates/opc-diameter-transport/src/runtime.rs)
+owns transport queues, correlated requests, watchdogs and disconnects, while
+applications compose these sans-IO overload, priority, and redirect engines at
+the routing boundary.
 
-RFC 8583 specifies Diameter load information; DRMP is specified by
-[RFC 7944](https://www.rfc-editor.org/rfc/rfc7944.html). Routing applications
-must apply [RFC 7683](https://www.rfc-editor.org/rfc/rfc7683.html) overload
-reports and [RFC 6733 §§6.1.8, 6.13, 6.14](https://www.rfc-editor.org/rfc/rfc6733.html#section-6.1.8)
-redirect usage/cache scope. Section 6.1.7 is predictive loop avoidance, not
-redirect caching.
+RFC 8583 specifies informational Diameter `Load` AVPs; DRMP is specified by
+[RFC 7944](https://www.rfc-editor.org/rfc/rfc7944.html). `DoicOverloadTracker`
+applies [RFC 7683](https://www.rfc-editor.org/rfc/rfc7683.html) `OC-OLR` reports
+per `(ApplicationId, HOST_REPORT|REALM_REPORT, Origin-Host|Origin-Realm)` with
+`OC-Sequence-Number` freshness, monotonic `OC-Validity-Duration` TTL (including
+zero-duration immediate termination), and deterministic uniform and
+DRMP-priority-aware `loss` abatement (`0..=100%`), while `DrmpPriorityQueue`
+provides a bounded 16-lane FIFO `PRIORITY_0`..`PRIORITY_15` queue (defaulting
+absent `DRMP` to `PRIORITY_10`). `RedirectCache` implements
+[RFC 6733 §§6.1.7, 6.1.8, 6.12–6.14, 7.1.3](https://www.rfc-editor.org/rfc/rfc6733.html#section-6.1.8)
+(`DIAMETER_REDIRECT_INDICATION` `3006` with `E=1`, `DONT_CACHE` immediate targets
+without caching, positive `Redirect-Max-Cache-Time` enforcement across
+`ALL_SESSION`..`ALL_HOST`, `ALL_HOST` keyed on the redirect-generating
+`Origin-Host` for both realm-routed and host-routed requests, §6.13 precedence
+order, monotonic TTL expiry, zeroize-on-drop `Session-Id`/`User-Name` storage,
+and self/agent/`Route-Record` loop filtering).
 
-The [overload tests](../crates/opc-proto-diameter/tests/swm_diameter_eap_overload.rs)
-cover request-conditioned negotiation and report bounds. The
-[redirect tests](../crates/opc-proto-diameter/tests/swm_diameter_eap_routing.rs)
-cover correlation, absent/DONT_CACHE semantics and required cache-time metadata.
-These are scope dispositions, not a full routing-agent implementation.
+The [DOIC/DRMP engine tests](../crates/opc-proto-diameter/tests/doic_drmp_overload.rs),
+[SWm overload tests](../crates/opc-proto-diameter/tests/swm_diameter_eap_overload.rs),
+[redirect cache tests](../crates/opc-proto-diameter/tests/redirect_cache_routing.rs),
+and [SWm redirect tests](../crates/opc-proto-diameter/tests/swm_diameter_eap_routing.rs)
+qualify these sans-IO engines and codec contracts.
 
 ## 5GS interworking work list #1357
 
@@ -374,27 +410,57 @@ claims live-peer or kernel migration qualification.
 
 | Finding | Verified behavior and disposition |
 | --- | --- |
-| IPCP DNS options | `opc-proto-gtpv2c::pco` already parses options 129/131, correlates Configure-Nak identifiers and requested options, and exposes primary/secondary DNS. The PCO regressions cover independent literal replies, unsolicited options, stale identifiers and unit-local malformed-input handling. |
-| Raw IPv4 checksum | Injection accepts validated packets rather than assembling a zero-checksum header. `Header::parse` calls `valid_ipv4_header`, which rejects an incorrect checksum; the fragmenter and ICMP builders compute new checksums. Linux raw `IP_HDRINCL` also fills the checksum. `whole_batch_is_validated_before_its_first_send` proves a corrupted fragment prevents any send. No missing checksum computation was reproduced. |
-| IPv6 fragment cache cleanup | The cited `model.rs` location has no fragment cache or timer. Outer reassembly belongs to the Linux kernel; the SDK does not own the reported IPv6 reassembly cache. Inner fragments are handled by the documented forwarding profile. No cache-expiry repair is claimed, and this disposition does not qualify full IPv6 outer reassembly. |
-| NAI SASLprep | RFC 7542 does not prescribe SASLprep in a Diameter AVP parser. It assigns normalization primarily to the edge with locale information and cautions AAA intermediaries against normalization. Preserve the received identity bytes; automatic parser rewriting could break exact EAP/User-Name correlation. |
-| DNS hostname syntax | Address queries validate RFC 1123 hostnames while SRV/S-NAPTR service-owner syntax remains separate (#1355). |
-| ICMP quote length | The IPv4 PTB builder already quotes the IPv4 header plus eight payload octets; `icmpv4_ptb_matches_rfc1191_layout_and_verifies_checksums` verifies the exact quote and both checksums. IPv6 uses its separate minimum-MTU quote rule. Moreover, RFC 1812 §4.3.2.3 recommends retaining more original IPv4 data within a 576-byte response; eight octets are not a universal maximum. |
-| IPv6 scope ID | The cited `opc-net-util` crate does not exist. The SCTP socket boundary already copies `scope_id` into native `sin6_scope_id` and restores it on readback. The new `link_local_scopes_survive_raw_and_packed_addresses` regression verifies three nonzero scope values, including `u32::MAX`, against literal packed offsets and native byte order. No production change is needed for this address conversion. The session TCP helper passes the complete `SocketAddr` to Tokio. |
+| IPCP DNS options | `opc-proto-gtpv2c::pco` parses options 129/131, correlates Configure-Nak identifiers and requested options, exposes primary/secondary DNS, and provides canonical network-to-MS `Configure-Nak` serialization via `PcoAddressConfiguration::encode_network_contents` with full round-trip regressions. |
+| Raw IPv4 checksum | Injection accepts validated packets rather than assembling a zero-checksum header. `Header::parse` calls `valid_ipv4_header`, which rejects an uncomputed `0x0000` or corrupted `IHL = 5..=15` header checksum; the fragmenter and ICMP builders compute ones'-complement checksums across `+0`/`-0` boundaries. Linux raw `IP_HDRINCL` also fills the checksum. `whole_batch_is_validated_before_its_first_send` proves a corrupted fragment prevents any send. |
+| IPv6 fragment cache cleanup | The cited `model.rs` location had no fragment cache or timer, and outer GTP-U reassembly remains kernel-owned. For bounded userspace/host IPv6 fragment handling, `opc_gtpu_dataplane::Ipv6FragmentReassembler` (`src/reassembly/ipv6_fragment.rs`) implements RFC 8200 §4.5, RFC 5722, and RFC 6946 with a 60-second first-arrival timeout and strict per-`(scope, src, dst, id)` train isolation across timer expiration and overlap discard. |
+| NAI SASLprep | RFC 7542 obsoletes RFC 4282 SASLprep/stringprep and forbids AAA intermediaries from mutating `User-Name`. `opc_proto_diameter::avp::nai` (`UserNameAvp`, `NaiView`, `Rfc7542Nai`) validates UTF-8, rejects NUL/C0/DEL/C1 control characters, and checks formal RFC 7542 §§2.1–2.2 and §3.3.1 NAI syntax while preserving exact wire UTF-8 bytes in redacted zeroize-on-drop storage. |
+| DNS hostname syntax | Unified `DnsQuery::new` (`ServiceDiscoveryMode::Address`) and SRV `dns_wire::valid_host` enforce RFC 1123 §2.1 ASCII LDH bounds (including single-trailing-dot stripping and leading-digit admission) plus RFC 3696 §2 alphabetic highest-level label validation, rejecting all-numeric TLDs and malformed dotted-decimal IPv4 strings while keeping `_service._proto` SRV/S-NAPTR owner syntax separate (#1355). |
+| ICMP quote length | `build_icmpv4_packet_too_big` quotes `IHL * 4 + 8` octets (`<= 68`) and `build_icmpv6_packet_too_big` quotes up to `1,232` octets (`1,280`-octet outer IPv6 minimum MTU per RFC 4443 §2.4(c)), while bounding both quotes against declared IPv4 `Total Length` and IPv6 `40 + Payload Length` (preserving RFC 2675 Hop-by-Hop jumbograms) so trailing L2 link padding is never quoted. |
+| IPv6 scope ID | The cited `opc-net-util` crate does not exist. The SCTP socket boundary already copies `scope_id` into native `sin6_scope_id` and restores it on readback. The `link_local_scopes_survive_raw_and_packed_addresses` regression verifies three nonzero scope values, including `u32::MAX`, against literal packed offsets and native byte order. The session TCP helper passes the complete `SocketAddr` to Tokio. |
 
 Witnesses: [PCO tests](../crates/opc-proto-gtpv2c/tests/pco.rs),
 [injection validation](../crates/opc-gtpu-dataplane/src/injection.rs),
 [shared IPv4 header validator](../crates/opc-gtpu-dataplane/src/inner_fragment.rs),
-[reassembly ownership](../crates/opc-gtpu-dataplane/src/reassembly.rs),
+[IPv6 host fragment reassembler](../crates/opc-gtpu-dataplane/src/reassembly/ipv6_fragment.rs),
+[IPv6 fragment isolation tests](../crates/opc-gtpu-dataplane/tests/ipv6_fragment_reassembly.rs),
+[RFC 7542 NAI validation](../crates/opc-proto-diameter/src/avp/nai.rs),
+[RFC 7542 NAI tests](../crates/opc-proto-diameter/tests/user_name_rfc7542_nai.rs),
+[DNS hostname contract tests](../crates/opc-peer-discovery/tests/dns_contracts.rs),
 [ICMP builders/tests](../crates/opc-gtpu-dataplane/src/icmp.rs),
 [SCTP native address conversion/tests](../crates/opc-libsctp-sys/src/linux.rs),
 and [TCP connect helper](../crates/opc-session-net/src/scope/socket.rs).
 
 Standards: [RFC 1877](https://www.rfc-editor.org/rfc/rfc1877.html),
 [Linux raw socket checksum behavior](https://www.man7.org/linux/man-pages/man7/raw.7.html),
-[RFC 7542 §2.6](https://www.rfc-editor.org/rfc/rfc7542.html#section-2.6),
+[RFC 8200 §4.5](https://www.rfc-editor.org/rfc/rfc8200.html#section-4.5),
+[RFC 5722](https://www.rfc-editor.org/rfc/rfc5722.html),
+[RFC 7542 §§2.1–2.6](https://www.rfc-editor.org/rfc/rfc7542.html#section-2.6),
+[RFC 1123 §2.1](https://www.rfc-editor.org/rfc/rfc1123.html#section-2.1),
+[RFC 3696 §2](https://www.rfc-editor.org/rfc/rfc3696.html#section-2),
 [RFC 1812 §4.3.2.3](https://www.rfc-editor.org/rfc/rfc1812.html#section-4.3.2.3),
+[RFC 4443 §2.4](https://www.rfc-editor.org/rfc/rfc4443.html#section-2.4),
 and [RFC 4007 §6](https://www.rfc-editor.org/rfc/rfc4007.html#section-6).
+
+## GTP-U typed control procedures #341
+
+`opc-proto-gtpu` models typed TS 29.281 R18.4.0 control messages (`EchoRequest`,
+`EchoResponse` with `Recovery=0`, `ErrorIndication` with mandatory `TEID Data I`
+and IPv4/IPv6 `GTP-U Peer Address` IE `133`, `SupportedExtensionHeadersNotification`,
+and `EndMarker`) alongside extension-header comprehension rules (§5.2.1).
+`opc-gtpu-dataplane` exposes backend-neutral `GtpuControlPort` support for
+outgoing `EchoRequest` probes and exact IPv4/IPv6 `SocketAddr` control tuples
+across the eBPF attachment socket, the retained Linux kernel-GTP UDP socket
+(#1084), and deterministic cross-platform `MockGtpuDataplaneBackend` attachments
+(including concrete, wildcard, link-local-scoped IPv6, and dual-stack binds,
+amplification budgets, attachment-generation fencing, and redacted `Debug`/error
+surfaces).
+
+Witnesses: [typed control codec](../crates/opc-proto-gtpu/src/control.rs),
+[control port boundary](../crates/opc-gtpu-dataplane/src/control_port.rs),
+[mock dataplane parity](../crates/opc-gtpu-dataplane/src/mock.rs),
+[backend control contracts](../crates/opc-gtpu-dataplane/tests/backend_control_contract.rs),
+and [control-port design](../crates/opc-gtpu-dataplane/docs/control-port.md).
+Source: [TS 29.281 V18.4.0 §§4.4.2.2, 4.4.3.2, 5.1, 5.2.1, 7.2, 7.3, 8.2–8.5](https://www.etsi.org/deliver/etsi_ts/129200_129299/129281/18.04.00_60/ts_129281v180400p.pdf).
 
 ## Management work list (#1363): gNMI subscription behavior
 
@@ -559,22 +625,24 @@ this change does not alter emergency behavior.
 
 | Finding | Verified behavior and disposition |
 | --- | --- |
-| NRF registration and heartbeat | Registration includes the supported NF profile fields. A returned heartBeatTimer replaces the remembered interval; 204 and responses without that attribute retain it. Initial registration without a timer uses the documented default. |
-| Discovery validity | Query encoding preserves the discovery parameters. Cache reuse is bounded by server validityPeriod. After a failed refresh the cache is looked up again, so an expired or invalidated entry cannot be returned through a saved stale snapshot. |
-| Priority and extensible metadata | The `3gpp-Sbi-Message-Priority` header accepts 0–31 (TS 29.500 §5.2.3.2.2). NF status preserves CANARY_RELEASE and unknown string extensions instead of rejecting an otherwise usable profile. |
-| Access-token claims | Explicit NRF token configuration accepts the producer NF type as a string or an audience UUID array containing the local producer instance. Signature, issuer/subject UUIDs, time, scope and peer binding remain checked. JWT-SVID retains its separate SPIFFE and audience policy. |
-| OAuth response challenge | Trusted API URI and scope configuration supplies the realm on every challenge and scope on insufficient-scope responses. Malformed Bearer credentials receive 401 with `error="invalid_token"` (TS 29.500 §6.7.3); duplicate Authorization headers receive 400 with `error="invalid_request"` (RFC 6750 §3.1). Both include the configured API realm, never request header content. Protected paths without matching challenge configuration fail closed. Problem responses use application/problem+json. |
-| HTTP transport and breaker | Cleartext defaults to port 80; TLS requires negotiated h2 and accepts IPv4/IPv6 address identities. Circuit-breaker failures remain scoped to transport/timeout and 5xx outcomes, rather than ordinary 4xx application responses. |
-| Service identifiers and metadata URL | The SMF event exposure identifier is nsmf-event-exposure. The console design records RFC 8414 metadata discovery with the well-known component before the issuer path. |
+| NRF registration and heartbeat | Registration serializes uppercase `NFType` and `NFStatus` wire tokens and omits absent optional fields. A returned `heartBeatTimer` on `201`/`200` `PUT` or `200` `PATCH` replaces the remembered interval; `204` and responses without that attribute retain it. Initial registration without a timer uses the documented default. |
+| Discovery validity | Mandatory `target-nf-type` and `requester-nf-type` filters and optional query parameters are preserved. Cache reuse is bounded by server `validityPeriod` and quote-aware RFC 9111 `Cache-Control` parsing (`1*DIGIT` `delta-seconds`, singleton `Age`/`Date`), with bounded negative-cache and stale-on-error lifetimes. |
+| Priority and extensible metadata | The `3gpp-Sbi-Message-Priority` header accepts unsigned ASCII `1*DIGIT` `0`–`31` (rejecting leading `+`, default `24`, lower value = higher priority per TS 29.500 §5.2.3.2.2). `NFStatus` preserves `CANARY_RELEASE` and unknown string extensions instead of rejecting an otherwise usable profile. |
+| Access-token claims | Explicit `NrfAccessToken` configuration checks `RS256` `alg` before JWKS lookup and accepts the producer `NFType` string or an `NfInstanceId` UUID array containing the local producer instance. Signature, hyphenated UUID `iss`/`sub`, `exp`, optional `nbf`, space-delimited `scope` and mTLS peer binding remain mandatory. JWT-SVID retains its separate SPIFFE and audience policy. |
+| OAuth response challenge | Trusted API URI and scope configuration supplies `realm` on every challenge and `scope` on insufficient-scope responses. Credential-less requests receive `401` with `WWW-Authenticate: Bearer realm="..."` omitting `error` (RFC 6750 §3.1); malformed/invalid Bearer tokens receive `401` with `error="invalid_token"` (TS 29.500 §6.7.3); insufficient scope receives `403` with `error="insufficient_scope"`; duplicate `Authorization` headers receive `400` with `error="invalid_request"`. All `ProblemDetails` responses (`IntoResponse` and rejections) emit `Content-Type: application/problem+json`. |
+| HTTP transport and breaker | Cleartext defaults to port `80` and HTTPS to `443`; TLS client and server builders pin and enforce negotiated ALPN `h2` without mutating caller configurations. Circuit-breaker failures remain scoped to transport/timeout and `5xx` outcomes (keeping `4xx` closed and enforcing exact `HalfOpen` `max_probes`). |
+| Service identifiers and metadata URL | All `opc_sbi::nrf::services` constants match TS 29.510 Table 6.1.6.3.11-1 (`nsmf-event-exposure`, `npcf-smpolicycontrol`, `npcf-am-policy-control`, `nnssf-nsselection`, `nnrf-oauth2`, etc.). `opc_sbi::auth::discovery` implements executable RFC 8414 §§2, 3.1, and 3.3 issuer URL validation, `/.well-known/oauth-authorization-server` path insertion before any issuer path, and exact code-point `issuer` verification, aligned with RFC 014 §10.3. |
 
 Witnesses: [NRF wire/cache tests](../crates/opc-sbi/tests/nrf_wire.rs),
 [token-profile tests](../crates/opc-sbi/tests/nrf_tokens.rs),
+[RFC 8414 metadata discovery](../crates/opc-sbi/src/auth/discovery.rs),
 [SBI HTTP/TLS tests](../crates/opc-sbi/tests/sbi_integration.rs),
 and [service identifiers](../crates/opc-sbi/src/nrf/services.rs).
-Sources: [TS 29.510 V18.6.0 §§5.2.2.3.2, 5.3.2.2.1 and 6.3.5.2.4](https://www.etsi.org/deliver/etsi_ts/129500_129599/129510/18.06.00_60/ts_129510v180600p.pdf),
-[TS 29.500 V18.6.0 §6.7.3](https://www.etsi.org/deliver/etsi_ts/129500_129599/129500/18.06.00_60/ts_129500v180600p.pdf),
-[RFC 6750 §3](https://www.rfc-editor.org/rfc/rfc6750.html#section-3), and
-[RFC 8414 §3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3).
+Sources: [TS 29.510 V18.6.0 §§5.2.2.3.2, 5.3.2.2.1, 6.1.6.3.11 and 6.3.5.2.4](https://www.etsi.org/deliver/etsi_ts/129500_129599/129510/18.06.00_60/ts_129510v180600p.pdf),
+[TS 29.500 V18.6.0 §§5.2.3.2.2, 5.2.7.2, 6.7.3](https://www.etsi.org/deliver/etsi_ts/129500_129599/129500/18.06.00_60/ts_129500v180600p.pdf),
+[RFC 6750 §3](https://www.rfc-editor.org/rfc/rfc6750.html#section-3),
+[RFC 8414 §§2, 3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3), and
+[RFC 9111 §§4.2, 5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.2).
 
 ## IKE fragmentation #1242
 
