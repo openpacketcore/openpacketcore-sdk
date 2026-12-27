@@ -5439,6 +5439,9 @@ mod platform {
         };
         opc_libsctp_sys::set_events(fd, events).map_err(|source| io_err("set_events", source))?;
         if stream_reconfig.is_enabled() {
+            opc_libsctp_sys::set_reconfig_supported(fd, true).map_err(|source| {
+                path_control_io_err("set_reconfig_supported", "stream_reconfiguration", source)
+            })?;
             apply_stream_reconfiguration_on_fd(fd, stream_reconfig)?;
         }
         if rto != RtoConfig::default() {
@@ -9506,7 +9509,16 @@ mod tests {
             ))
             .await
             .unwrap();
-        let first = accepted.recv().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = accepted.recv().await.unwrap();
+                if !message.notification {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("bounded pre-reset payload delivery");
         assert_eq!(first.payload, Bytes::from_static(b"before-reset"));
         assert_eq!(first.stream_id, 1);
 
@@ -9531,5 +9543,26 @@ mod tests {
                 ..
             })
         ));
+
+        client
+            .send(OutboundMessage::ordered(
+                Bytes::from_static(b"after-reset"),
+                1,
+                NGAP_PPID,
+            ))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = accepted.recv().await.unwrap();
+                if !message.notification {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("bounded post-reset payload delivery");
+        assert_eq!(second.payload, Bytes::from_static(b"after-reset"));
+        assert_eq!(second.stream_id, 1);
     }
 }

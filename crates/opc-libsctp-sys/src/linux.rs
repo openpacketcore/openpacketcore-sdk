@@ -19,6 +19,7 @@ const SCTP_SOCKOPT_CONNECTX_OLD: libc::c_int = 107;
 const SCTP_GET_PEER_ADDRS: libc::c_int = 108;
 const SCTP_GET_LOCAL_ADDRS: libc::c_int = 109;
 const SCTP_SOCKOPT_CONNECTX: libc::c_int = 110;
+const SCTP_RECONFIG_SUPPORTED: libc::c_int = 117;
 const SCTP_ENABLE_STREAM_RESET: libc::c_int = 118;
 const SCTP_RESET_STREAMS: libc::c_int = 119;
 const SCTP_RESET_ASSOC: libc::c_int = 120;
@@ -688,6 +689,24 @@ pub fn delete_auth_key(fd: BorrowedFd<'_>, assoc_id: i32, key_id: u16) -> io::Re
         SCTP_AUTH_DELETE_KEY,
         &raw_auth_key_id(assoc_id, key_id),
     )
+}
+
+pub fn set_reconfig_supported(fd: BorrowedFd<'_>, enabled: bool) -> io::Result<()> {
+    set_sockopt(
+        fd,
+        libc::IPPROTO_SCTP,
+        SCTP_RECONFIG_SUPPORTED,
+        &SctpAssocValue {
+            assoc_id: 0,
+            value: u32::from(enabled),
+        },
+    )
+}
+
+pub fn peer_reconfig_supported(fd: BorrowedFd<'_>, assoc_id: i32) -> io::Result<bool> {
+    let mut value = SctpAssocValue { assoc_id, value: 0 };
+    get_sockopt(fd, libc::IPPROTO_SCTP, SCTP_RECONFIG_SUPPORTED, &mut value)?;
+    Ok(value.value != 0)
 }
 
 pub fn set_stream_reset_config(
@@ -2179,6 +2198,7 @@ mod tests {
 
     #[test]
     fn stream_reset_options_match_linux_uapi_and_enforce_bounds() {
+        assert_eq!(SCTP_RECONFIG_SUPPORTED, 117);
         assert_eq!(SCTP_ENABLE_STREAM_RESET, 118);
         assert_eq!(SCTP_RESET_STREAMS, 119);
         assert_eq!(SCTP_RESET_ASSOC, 120);

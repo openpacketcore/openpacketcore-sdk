@@ -202,10 +202,11 @@ retirement barriers without dropping in-flight multi-stream application traffic.
 [RFC 6525 §§6.1.1–6.1.3, 6.3.1–6.3.4](https://www.rfc-editor.org/rfc/rfc6525.html#section-6.3.1)
 separates enabling stream reconfiguration from subscribing to its events.
 `opc-libsctp-sys` and `opc-sctp` now expose `SctpStreamReconfigPolicy`
-(`SCTP_ENABLE_STREAM_RESET`, `SCTP_RESET_STREAMS`, `SCTP_RESET_ASSOC` and
-`SCTP_ADD_STREAMS`), disabled by default and verified against `<linux/sctp.h>`,
-while strictly disqualifying stream-reconfiguration-enabled associations from
-RFC 6083 DTLS (`is_pristine_rfc6083_auth_state() == false`).
+(`SCTP_RECONFIG_SUPPORTED`, `SCTP_ENABLE_STREAM_RESET`, `SCTP_RESET_STREAMS`,
+`SCTP_RESET_ASSOC` and `SCTP_ADD_STREAMS`), disabled by default and verified
+against `<linux/sctp.h>`, while strictly disqualifying
+stream-reconfiguration-enabled associations from RFC 6083 DTLS
+(`is_pristine_rfc6083_auth_state() == false`).
 
 `SctpAssociationAbortHandle::abort_on_wire` uses zero-time SO_LINGER and drops
 the owned Tokio registration synchronously before closing the descriptor.

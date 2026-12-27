@@ -44,6 +44,7 @@ FIELD(sctp_pdapi_event, pdapi_indication, 8);
 FIELD(sctp_pdapi_event, pdapi_assoc_id, 12);
 FIELD(sctp_pdapi_event, pdapi_stream, 16);
 FIELD(sctp_pdapi_event, pdapi_seq, 20);
+VALUE(SCTP_RECONFIG_SUPPORTED, 117);
 VALUE(SCTP_ENABLE_STREAM_RESET, 118);
 VALUE(SCTP_RESET_STREAMS, 119);
 VALUE(SCTP_RESET_ASSOC, 120);

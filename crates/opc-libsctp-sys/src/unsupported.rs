@@ -172,6 +172,14 @@ pub fn delete_auth_key(_fd: BorrowedFd<'_>, _assoc_id: i32, _key_id: u16) -> io:
     Err(unsupported())
 }
 
+pub fn set_reconfig_supported(_fd: BorrowedFd<'_>, _enabled: bool) -> io::Result<()> {
+    Err(unsupported())
+}
+
+pub fn peer_reconfig_supported(_fd: BorrowedFd<'_>, _assoc_id: i32) -> io::Result<bool> {
+    Err(unsupported())
+}
+
 pub fn set_stream_reset_config(
     _fd: BorrowedFd<'_>,
     _assoc_id: i32,

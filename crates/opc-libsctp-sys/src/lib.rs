@@ -517,6 +517,23 @@ impl StreamResetDirection {
     }
 }
 
+/// Enable or disable negotiation of RFC 6525 Stream Reconfiguration (`RECONF`)
+/// for future associations via `SCTP_RECONFIG_SUPPORTED` (`117`).
+///
+/// Linux requires `SCTP_RECONFIG_SUPPORTED` to be enabled before `listen` or
+/// `connect` when `sysctl net.sctp.reconf_enable` is `0`, otherwise
+/// `SCTP_RESET_STREAMS`, `SCTP_RESET_ASSOC`, and `SCTP_ADD_STREAMS` fail with
+/// `ENOPROTOOPT`.
+pub fn set_reconfig_supported(fd: BorrowedFd<'_>, enabled: bool) -> io::Result<()> {
+    platform::set_reconfig_supported(fd, enabled)
+}
+
+/// Read back whether RFC 6525 Stream Reconfiguration (`RECONF`) is enabled or
+/// negotiated via `SCTP_RECONFIG_SUPPORTED` (`117`).
+pub fn peer_reconfig_supported(fd: BorrowedFd<'_>, assoc_id: AssocId) -> io::Result<bool> {
+    platform::peer_reconfig_supported(fd, assoc_id)
+}
+
 /// Configure `SCTP_ENABLE_STREAM_RESET` (RFC 6525 section 6.3.1).
 ///
 /// The association identifier is ignored on one-to-one sockets.
