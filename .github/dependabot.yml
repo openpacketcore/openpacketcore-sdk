@@ -56,6 +56,17 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # Hold Kubernetes v0.38+ modules until sigs.k8s.io/controller-runtime
+      # releases v0.26.x with sigs.k8s.io/structured-merge-diff/v7 support.
+      - dependency-name: "k8s.io/api"
+        versions: [">= 0.38.0"]
+      - dependency-name: "k8s.io/apimachinery"
+        versions: [">= 0.38.0"]
+      - dependency-name: "k8s.io/client-go"
+        versions: [">= 0.38.0"]
+      - dependency-name: "k8s.io/apiextensions-apiserver"
+        versions: [">= 0.38.0"]
 
   - package-ecosystem: github-actions
     directory: /

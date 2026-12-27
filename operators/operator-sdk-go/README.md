@@ -20,9 +20,9 @@ directives for this SDK. The release path for this monorepo subdirectory is:
   resolves to this subdirectory; and
 - use local `go.work` workspaces only for unpublished SDK checkout testing.
 
-The minimum supported toolchain is Go 1.26.10. The helper dependency line is
-intentionally aligned with Kubernetes `v0.36.x` and controller-runtime
-`v0.24.x`; downstream operators on older Go versions should either upgrade or
+The minimum supported toolchain is Go 1.26.12. The helper dependency line is
+intentionally aligned with Kubernetes `v0.37.x` and controller-runtime
+`v0.25.x`; downstream operators on older Go versions should either upgrade or
 pin an older SDK module release that explicitly supports their toolchain.
 
 ## Status and boundary
