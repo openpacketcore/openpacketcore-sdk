@@ -53,6 +53,24 @@
 //! and a versioned, explicitly sensitive snapshot/restore form with a stable
 //! completion token. Peer selection, deadlines, and routability remain caller
 //! policy; no plaintext persistence backend is provided.
+//! `overload` adds a bounded sans-IO RFC 7683 DOIC Reacting-Node Overload
+//! Control State (OCS) tracker (`OC-OLR` host and realm scope tracking,
+//! `OC-Sequence-Number` freshness, monotonic `OC-Validity-Duration` expiry and
+//! `0`-duration immediate termination, deterministic and DRMP-priority-aware
+//! `loss` abatement) together with an RFC 7944 `DRMP` priority extractor and
+//! bounded 16-lane FIFO priority queue (`PRIORITY_0`..=`PRIORITY_15`,
+//! defaulting to `PRIORITY_10`).
+//! `routing` adds a bounded sans-IO RFC 6733 `DIAMETER_REDIRECT_INDICATION`
+//! (`3006`) redirect cache honoring `Redirect-Host-Usage` (`DONT_CACHE`
+//! immediate-only through `ALL_SESSION`..`ALL_HOST` with RFC 6733 §6.13
+//! lookup precedence), `Redirect-Max-Cache-Time` monotonic TTL enforcement,
+//! and self/agent/`Route-Record` redirect-loop filtering.
+//! `avp::twan` provides the 3GPP `3GPP-TWAN-Identifier` (`AVP 29`, Vendor
+//! `10415`, TS 29.061 §16.4.7.2 / TS 29.274 §8.100) binary `OctetString`
+//! codec enforcing `1..=32` SSID octets and exact 6-octet BSSID framing, while
+//! `avp::nai` provides redacted, zeroize-on-drop `User-Name` (`RFC 6733 §8.14`)
+//! and `RFC 7542` NAI validation that preserves exact wire UTF-8 bytes without
+//! SASLprep rewriting.
 //!
 //! The crate is experimental and not yet an ADR 0015 conformance claim; see
 //! `CONFORMANCE.md` before treating any fixture or dictionary entry as release
@@ -82,9 +100,13 @@ pub mod end_to_end;
 #[cfg(feature = "base")]
 pub mod error_answer;
 #[cfg(feature = "base")]
+pub mod overload;
+#[cfg(feature = "base")]
 pub mod parser_error;
 #[cfg(feature = "peer")]
 pub mod peer;
+#[cfg(feature = "base")]
+pub mod routing;
 #[cfg(feature = "base")]
 pub mod transaction;
 

@@ -1995,3 +1995,63 @@ fn dictionary_declares_dea_only_command_applicability_and_grouped_types() {
     assert_eq!(bssid_definition.spec_ref().doc(), "TS32299");
     assert_eq!(bssid_definition.spec_ref().section(), "7.2.30A");
 }
+
+#[test]
+fn wire_decode_enforces_exact_ssid_octet_bounds_and_bssid_text_length() {
+    // 1. Valid 1-octet minimum and 32-octet maximum SSID wire AVPs decode and preserve exact length.
+    for valid_ssid in [&b"W"[..], &[b'S'; 32][..]] {
+        let mut children = access_children(false, false, None);
+        children[0] = raw_avp(
+            swm::AVP_SSID,
+            AvpFlags::VENDOR,
+            Some(VENDOR_ID_3GPP),
+            valid_ssid,
+        );
+        let access = access_avp_with(&children, AvpFlags::VENDOR, Some(VENDOR_ID_3GPP));
+        let wire = answer_wire(&[access]);
+        let corr = correlated(&wire);
+        let parsed = corr
+            .wlan_location()
+            .expect("valid SSID wire fixture decodes")
+            .access_network_info();
+        assert_eq!(parsed.ssid().as_str().as_bytes(), valid_ssid);
+        assert_eq!(
+            parsed.bssid().map(|b| b.octets()),
+            Some([0x02, 0xab, 0xcd, 0xef, 0x00, 0x01])
+        );
+    }
+
+    // 2. Empty (0-octet) and overlong (33-octet) SSID wire AVPs fail closed on decode.
+    for bad_ssid in [&b""[..], &[b'X'; 33][..]] {
+        let mut children = access_children(false, false, None);
+        children[0] = raw_avp(
+            swm::AVP_SSID,
+            AvpFlags::VENDOR,
+            Some(VENDOR_ID_3GPP),
+            bad_ssid,
+        );
+        let access = access_avp_with(&children, AvpFlags::VENDOR, Some(VENDOR_ID_3GPP));
+        let err = parse(&answer_wire(&[access])).expect_err("out-of-bounds wire SSID rejected");
+        assert_spec_ref(&err, "3gpp", "TS29273", "5.2.3.22");
+    }
+
+    // 3. Raw 6-octet binary BSSID, truncated 16-octet, overlong 18-octet, and mixed-separator BSSID
+    //    fail closed on TS 32.299 §7.2.30A UTF8String BSSID AVP (code 2716).
+    for bad_bssid in [
+        &[0x02, 0xab, 0xcd, 0xef, 0x00, 0x01][..],
+        &b"02-AB-CD-EF-00-0"[..],
+        &b"02-AB-CD-EF-00-010"[..],
+        &b"02-AB:CD-EF-00-01"[..],
+    ] {
+        let mut children = access_children(false, false, None);
+        children[1] = raw_avp(
+            swm::AVP_BSSID,
+            AvpFlags::VENDOR | AvpFlags::MANDATORY,
+            Some(VENDOR_ID_3GPP),
+            bad_bssid,
+        );
+        let access = access_avp_with(&children, AvpFlags::VENDOR, Some(VENDOR_ID_3GPP));
+        let err = parse(&answer_wire(&[access])).expect_err("malformed wire BSSID rejected");
+        assert_spec_ref(&err, "3gpp", "TS32299", "7.2.30A");
+    }
+}

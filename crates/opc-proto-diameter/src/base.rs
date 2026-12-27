@@ -114,6 +114,8 @@ pub const RESULT_CODE_DIAMETER_UNABLE_TO_DELIVER: u32 = 3002;
 pub const RESULT_CODE_DIAMETER_REALM_NOT_SERVED: u32 = 3003;
 /// Too-busy protocol-error result code.
 pub const RESULT_CODE_DIAMETER_TOO_BUSY: u32 = 3004;
+/// Redirect-indication protocol-error result code (RFC 6733 §6.1.8, §7.1.3).
+pub const RESULT_CODE_DIAMETER_REDIRECT_INDICATION: u32 = 3006;
 /// Application unsupported protocol-error result code.
 pub const RESULT_CODE_DIAMETER_APPLICATION_UNSUPPORTED: u32 = 3007;
 /// Invalid Diameter header bits protocol-error result code.
