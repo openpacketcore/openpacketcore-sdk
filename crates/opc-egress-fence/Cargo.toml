@@ -16,7 +16,7 @@ publish = false
 [dependencies]
 async-trait = { workspace = true }
 aya = { version = "0.14" }
-aya-obj = { version = "0.3" }
+aya-obj = { version = "0.6" }
 nix = { workspace = true, features = ["net", "socket"] }
 opc-egress-fence-common = { path = "../opc-egress-fence-common", version = "0.2.0" }
 opc-linux-gtpu-sys = { path = "../opc-linux-gtpu-sys", version = "0.2.0" }
