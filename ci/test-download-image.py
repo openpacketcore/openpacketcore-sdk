@@ -332,7 +332,7 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(pins["IMAGE_SHA"], UBUNTU_SHA)
         gtpu = (ROOT / ".github/workflows/gtpu-privileged.yml").read_text()
         ipsec = (ROOT / ".github/workflows/ipsec-xfrm.yml").read_text()
-        cache_pattern = (r'uses: actions/cache@v5\n        with:\n'
+        cache_pattern = (r'uses: actions/cache@v6\n        with:\n'
                          r'          path: (.+)\n          key: (.+)\n')
         caches = dict(re.findall(cache_pattern, gtpu + ipsec))
         self.assertEqual(len(caches), 6)

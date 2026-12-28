@@ -33,6 +33,13 @@ changes:
   public points remain uncompressed SEC1, and certificate parsing retains its
   existing bounded DER path. This arithmetic migration preserves the suite,
   group and signature encodings described below.
+- The RustCrypto symmetric/hash/random dependencies align with the root SDK
+  workspace (`sha2 0.11`, `hmac 0.13`, `aes =0.9.4`, `aes-gcm 0.11`, `ccm 0.6`,
+  `chacha20 0.10`, `chacha20poly1305 0.11`, `rand 0.10`). Secure random filling
+  uses the fallible `getrandom::fill` interface, and unused optional `hkdf`,
+  `generic-array`, and `rand_core` dependencies are removed. AEAD calls use
+  `aead 0.6` `AeadInOut` and array-backed `Nonce`/`Tag` conversions without
+  changing wire encodings or error contracts.
 - DTLS 1.2 adds ECDHE-RSA AES-128/256-GCM and legacy DHE-RSA AES-128-GCM.
   Both built-in providers use ring for RSA-PSS-RSAE and PKCS#1 SHA-256/384;
   ClientHello signature capabilities include those schemes alongside ECDSA.
@@ -49,10 +56,10 @@ changes:
   an explicit legacy exception. The engine still fails closed without fatal
   DH alerts; it does not claim complete RFC 7919 alert compliance.
 - The standalone lockfile also updates `time` past RUSTSEC-2026-0009, with a
-  manifest minimum of 0.3.47. The fork's MSRV is now 1.88, below the SDK's 1.89
-  floor. Equivalent divisibility/chunk operations and short-circuit let chains
-  retain strict Clippy checks at this MSRV; protocol guards and their evaluation
-  order are unchanged.
+  manifest minimum of 0.3.47. With `aes =0.9.4`, the fork's MSRV is now
+  1.89.0, matching the SDK's 1.89 floor. Equivalent divisibility/chunk
+  operations and short-circuit let chains retain strict Clippy checks at this
+  MSRV; protocol guards and their evaluation order are unchanged.
 
 - The explicit mutual-certificate SCTP profile supports a bounded RFC 6066
   server name. It emits and validates a single host_name/empty acknowledgement,

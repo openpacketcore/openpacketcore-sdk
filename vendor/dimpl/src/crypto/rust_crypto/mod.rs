@@ -89,7 +89,7 @@ use super::CryptoProvider;
 ///
 /// # Random Number Generation
 ///
-/// Uses `OsRng` from the `rand` crate for cryptographically secure random number generation.
+/// Uses `getrandom` for cryptographically secure random number generation.
 pub fn default_provider() -> CryptoProvider {
     CryptoProvider {
         // Shared components
