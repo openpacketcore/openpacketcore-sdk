@@ -41,7 +41,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-aya = { version = "0.14" }
+aya = { version = "0.16" }
 aya-obj = { version = "0.3" }
 sha1 = { workspace = true }
 rustix = { version = "1", features = ["fs", "process", "system", "thread", "time"] }
