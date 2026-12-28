@@ -63,7 +63,7 @@ x509-parser = { version = "0.18.1" }
 # Preserve range-checked u64/usize SQL conversions across all SQLite consumers.
 rusqlite = { version = "0.41.1", features = ["fallible_uint"] }
 rcgen = { version = "0.14" }
-nix = { version = "0.31.3", default-features = false }
+nix = { version = "0.32.0", default-features = false }
 openraft = { version = "=0.9.25", git = "https://github.com/openpacketcore/openraft", rev = "2e1fb7455752455a3505b354d003d6effa55985d", features = ["serde", "storage-v2", "single-term-leader"] }
 postcard = { version = "=1.2.0", default-features = false, features = ["alloc", "use-std"] }
 
