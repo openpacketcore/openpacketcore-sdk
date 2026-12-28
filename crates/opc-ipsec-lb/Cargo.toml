@@ -38,7 +38,7 @@ tokio-rustls = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-aya = { version = "0.14" }
+aya = { version = "0.16" }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["net", "sched", "socket"] }
